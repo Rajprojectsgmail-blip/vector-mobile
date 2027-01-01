@@ -5,9 +5,11 @@
  */
 
 import { EYE_COLOR_PRESETS, MOOD_CONFIG } from './config/vectorConfigs.js';
+import { loadRealVectorConfigs } from './engine/configLoader.js';
 import { MoodEngine } from './engine/moodEngine.js';
 import { BehaviorTree } from './engine/behaviorTree.js';
 import { ProceduralFace } from './face/proceduralFace.js';
+import { AnimationPlayer } from './face/animationPlayer.js';
 import { AudioCueEngine } from './audio/audioCueEngine.js';
 import { CameraVision } from './vision/cameraVision.js';
 import { HardwareBridge } from './hardware/hardwareBridge.js';
@@ -20,14 +22,20 @@ const world3dStateBadge = document.getElementById('world3d-state-badge');
 const settingsDrawer = document.getElementById('settings-drawer');
 const miniToast = document.getElementById('mini-toast');
 
-// Core modular subsystems
+// Core modular subsystems (backed by real kercre123/victor JSON configs, animations & MP3 SFX)
 const mood = new MoodEngine();
 const face = new ProceduralFace(faceCanvas);
 const audio = new AudioCueEngine();
+const animPlayer = new AnimationPlayer({ face, audio });
 const hardware = new HardwareBridge();
 const vision = new CameraVision();
-const bt = new BehaviorTree({ mood, face, audio, hardware });
+const bt = new BehaviorTree({ mood, face, audio, hardware, animPlayer });
 const world3d = new VirtualWorld3D(world3dContainer, faceCanvas, hardware);
+
+// Load authentic JSON configs from ./assets/config/ (non-blocking)
+loadRealVectorConfigs().then((cfg) => {
+  mood.applyRealConfigs(cfg);
+});
 
 // UI helpers
 let toastTimer = null;
@@ -282,8 +290,11 @@ function updateTelemetry(nowMs) {
   btBranchEl.textContent = bt.activeBranch;
   btBehaviorEl.textContent = bt.activeBehavior;
   btMoodEl.textContent = mSnap.simpleMood;
-  btCueEl.textContent = audio.lastCue;
-  world3dStateBadge.textContent = `${bt.activeBehavior} · ${mSnap.simpleMood}`;
+  btCueEl.textContent = audio.lastFile
+    ? `${audio.lastCue} (${audio.lastFile})`
+    : audio.lastCue;
+  const animTag = animPlayer.activeClipName ? ` · ${animPlayer.activeClipName}` : '';
+  world3dStateBadge.textContent = `${bt.activeBehavior} · ${mSnap.simpleMood}${animTag}`;
 
   for (const type of MOOD_CONFIG.emotionTypes) {
     const val = mSnap.values[type];
@@ -311,7 +322,10 @@ function loop(nowMs) {
   mood.update(dt);
   bt.update(dt);
 
-  // 3. Render fullscreen ProceduralFace (184×96 native rig)
+  // 3. Step real Vector JSON keyframe AnimationPlayer (drives real eyes, head, lift & RobotAudioKeyFrames)
+  animPlayer.update(dt);
+
+  // 4. Render fullscreen ProceduralFace (184×96 native rig)
   face.update(dt);
   face.render();
 

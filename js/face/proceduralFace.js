@@ -123,9 +123,29 @@ export class ProceduralFace {
     this.target.faceAngle = expr.faceAngle || 0;
   }
 
+  /**
+   * Drive the face directly from a real Anki Vector ProceduralFaceKeyFrame
+   * (25-element leftEye/rightEye arrays + faceCenter/faceScale/faceAngle).
+   */
+  applyKeyFrame(kf) {
+    this._keyframeOverride = kf;
+    this._keyframeOverrideTimer = 0.2;
+    if (kf.left) {
+      this.target.left = { ...this.target.left, ...kf.left };
+    }
+    if (kf.right) {
+      this.target.right = { ...this.target.right, ...kf.right };
+    }
+    this.target.faceAngle = kf.faceAngle ?? 0;
+  }
+
   update(dt_s) {
     const dt = Math.min(dt_s, 0.1);
     this.time_s += dt;
+    if (this._keyframeOverrideTimer > 0) {
+      this._keyframeOverrideTimer = Math.max(0, this._keyframeOverrideTimer - dt);
+      if (this._keyframeOverrideTimer === 0) this._keyframeOverride = null;
+    }
 
     // Smooth eye parameter interpolation
     const speed = Math.min(1, dt * 10);
@@ -245,17 +265,27 @@ export class ProceduralFace {
     const sleepPulse =
       this.expressionName === 'sleeping' ? 0.92 + Math.sin(this.time_s * 1.4) * 0.08 : 1.0;
 
+    const kf = this._keyframeOverride;
+    const kfShiftX = kf ? (kf.faceCenterX || 0) : 0;
+    const kfShiftY = kf ? (kf.faceCenterY || 0) : 0;
+    const kfScaleX = kf ? Math.max(0.2, kf.faceScaleX || 1) : 1;
+    const kfScaleY = kf ? Math.max(0.2, kf.faceScaleY || 1) : 1;
+
     ctx.save();
-    ctx.translate(W / 2 + look.xShift * scale * 0.9, H / 2 + look.yShift * scale * 0.9);
+    ctx.translate(
+      W / 2 + (look.xShift * 0.9 + kfShiftX) * scale,
+      H / 2 + (look.yShift * 0.9 + kfShiftY) * scale
+    );
     ctx.rotate((this.current.faceAngle * Math.PI) / 180);
+    ctx.scale(kfScaleX, kfScaleY);
 
     const nominalLeftX = -FACE_DISPLAY.NOMINAL_EYE_SPACING / 2;
     const nominalRightX = FACE_DISPLAY.NOMINAL_EYE_SPACING / 2;
 
     this._drawEye(
       ctx,
-      nominalLeftX + look.reduceIOD,
-      0,
+      nominalLeftX + look.reduceIOD + (this.current.left.EyeCenterX || 0),
+      this.current.left.EyeCenterY || 0,
       this.current.left,
       look.leftScaleY * sleepPulse,
       scale,
@@ -264,8 +294,8 @@ export class ProceduralFace {
     );
     this._drawEye(
       ctx,
-      nominalRightX - look.reduceIOD,
-      0,
+      nominalRightX - look.reduceIOD + (this.current.right.EyeCenterX || 0),
+      this.current.right.EyeCenterY || 0,
       this.current.right,
       look.rightScaleY * sleepPulse,
       scale,

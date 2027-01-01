@@ -17,11 +17,12 @@
 import { BEHAVIOR_PRIORITIES } from '../config/vectorConfigs.js';
 
 export class BehaviorTree {
-  constructor({ mood, face, audio, hardware }) {
+  constructor({ mood, face, audio, hardware, animPlayer = null }) {
     this.mood = mood;
     this.face = face;
     this.audio = audio;
     this.hardware = hardware;
+    this.animPlayer = animPlayer;
 
     this.activeMode = 'Normal'; // Normal | QuietMode | SleepCycle | EmergencyMode
     this.activeBranch = 'HighLevelAI';
@@ -107,6 +108,29 @@ export class BehaviorTree {
     }
     if (opts.expression) {
       this.face.setExpression(opts.expression);
+    }
+    // Trigger real extracted Anki Vector JSON animation clip for this behavior/reaction
+    if (this.animPlayer) {
+      const ANIM_MAP = {
+        Listening: 'wake',
+        Celebrate: 'happy',
+        ReactToScold: 'frustrated',
+        PettingStart: 'pet_start',
+        PettingBliss: 'pet_bliss',
+        CliffReact: 'cliff',
+        AvoidObstacle: 'obstacle',
+        DizzyShake: 'dizzy',
+        Sleeping: 'sleep_loop',
+        GoToSleep: 'sleep_in',
+        ObservingOnCharger: 'charger',
+        PlayingWithCube: 'cube',
+        Socializing: 'greeting',
+        Exploring: 'explore',
+      };
+      const cat = ANIM_MAP[behavior];
+      if (cat) {
+        this.animPlayer.playCategory(cat, { loop: behavior === 'Sleeping' || behavior === 'PettingBliss' });
+      }
     }
     this._log(`${behavior}`);
     if (this.onStateChange) {
@@ -616,10 +640,12 @@ export class BehaviorTree {
 
   _applyOutputs(l, r, head, lift, gx, gy, dt) {
     const smooth = Math.min(1, dt * 8);
+    const targetHead = this.animPlayer?.currentHeadRad ?? head;
+    const targetLift = this.animPlayer?.currentLift01 ?? lift;
     this.cmd.leftWheel += (l - this.cmd.leftWheel) * smooth;
     this.cmd.rightWheel += (r - this.cmd.rightWheel) * smooth;
-    this.cmd.headAngle += (head - this.cmd.headAngle) * smooth;
-    this.cmd.liftHeight += (lift - this.cmd.liftHeight) * smooth;
+    this.cmd.headAngle += (targetHead - this.cmd.headAngle) * smooth;
+    this.cmd.liftHeight += (targetLift - this.cmd.liftHeight) * smooth;
 
     this.face.setGazeTarget(gx, gy);
     this.hardware.sendCommand({

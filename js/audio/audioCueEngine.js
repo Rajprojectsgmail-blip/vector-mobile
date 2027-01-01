@@ -1,19 +1,44 @@
 /**
- * AudioCueEngine — lightweight coded sound-event synthesizer replacing heavy Wwise .bnk/.wem assets.
- * Maps Vector's behavior tree & mood sound cues directly to expressive Web Audio API chirps,
- * chimes, trills, purrs, and snores modulated by Robot_Vic_Stimulation & Robot_Vic_Held_Trust.
+ * AudioCueEngine — plays ONLY REAL Anki Vector audio assets extracted from
+ * kercre123/victor-audio-assets (Victor_SFX.bnk + victor_linux/*.wem -> .mp3).
  *
- * Also provides an optional lightweight voice/wake-word hook:
- *   1. Native browser SpeechRecognition (zero download)
- *   2. Optional local Termux Vosk WebSocket bridge (ws://localhost:2700)
+ * ZERO procedural oscillator/beep/chirp synthesis exists in this file.
+ * Maps both exact Wwise event names (from RobotAudioKeyFrame) and behavior categories
+ * directly to real converted MP3 files indexed in ./assets/audio/audio_manifest.json.
  */
+
+const CUE_TO_CATEGORY = {
+  wake_chime: 'wake',
+  chirp_curious: 'curious',
+  chirp_greet: 'greeting',
+  happy_trill: 'happy',
+  pet_start: 'pet_start',
+  pet_purr: 'pet_purr',
+  ack_chirp: 'ack',
+  ack_soft: 'idle',
+  annoyed_grunt: 'angry',
+  alert_startle: 'startle',
+  obstacle_chirp: 'obstacle',
+  dizzy_warble: 'dizzy',
+  determined_blip: 'determined',
+  idle_blip: 'idle',
+  charger_dock: 'charger',
+  sleep_yawn: 'sleep_in',
+  sleep_snore: 'sleep_snore',
+};
 
 export class AudioCueEngine {
   constructor() {
     this.ctx = null;
     this.enabled = true;
-    this.volume = 0.35;
+    this.volume = 0.72;
     this.lastCue = 'none';
+    this.lastFile = '';
+
+    this.manifest = null;
+    this.manifestReady = false;
+    this.bufferCache = new Map();
+    this.activeSources = new Set();
 
     // Voice / wake-word state
     this.recognition = null;
@@ -22,130 +47,115 @@ export class AudioCueEngine {
     this.onWakeWord = null;
     this.onVoiceIntent = null;
     this.onVoiceStatus = null;
+
+    this._loadManifest();
+  }
+
+  async _loadManifest() {
+    try {
+      const res = await fetch('./assets/audio/audio_manifest.json');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      this.manifest = await res.json();
+      this.manifestReady = true;
+    } catch (e) {
+      console.error('Failed to load real Vector audio_manifest.json:', e);
+    }
   }
 
   unlock() {
     if (!this.ctx) {
       const AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) return;
-      this.ctx = new AC();
+      if (AC) this.ctx = new AC();
     }
-    if (this.ctx.state === 'suspended') {
+    if (this.ctx && this.ctx.state === 'suspended') {
       this.ctx.resume().catch(() => {});
     }
   }
 
-  _tone({ type = 'sine', f0 = 440, f1 = 660, dur = 0.12, delay = 0, gain = 1.0 }) {
-    if (!this.ctx || !this.enabled || this.volume <= 0.001) return;
-    const now = this.ctx.currentTime + delay;
-    const osc = this.ctx.createOscillator();
-    const amp = this.ctx.createGain();
-    osc.type = type;
-    osc.frequency.setValueAtTime(Math.max(40, f0), now);
-    if (f1 !== f0) {
-      osc.frequency.exponentialRampToValueAtTime(Math.max(40, f1), now + dur);
+  async _playUrl(url, volumeScale = 1.0) {
+    if (!this.enabled || !url) return false;
+    this.lastFile = url.split('/').pop();
+
+    // Prefer Web Audio buffer playback for gapless mobile latency (still 100% real MP3 file!)
+    if (this.ctx && this.ctx.state === 'running') {
+      try {
+        let buf = this.bufferCache.get(url);
+        if (!buf) {
+          const res = await fetch(url);
+          if (!res.ok) return false;
+          const arr = await res.arrayBuffer();
+          buf = await this.ctx.decodeAudioData(arr);
+          if (this.bufferCache.size > 160) {
+            const firstKey = this.bufferCache.keys().next().value;
+            this.bufferCache.delete(firstKey);
+          }
+          this.bufferCache.set(url, buf);
+        }
+        const src = this.ctx.createBufferSource();
+        const gain = this.ctx.createGain();
+        src.buffer = buf;
+        gain.gain.value = Math.max(0, Math.min(1, this.volume * volumeScale));
+        src.connect(gain);
+        gain.connect(this.ctx.destination);
+        this.activeSources.add(src);
+        src.onended = () => this.activeSources.delete(src);
+        src.start(0);
+        return true;
+      } catch (_) {
+        // Fallback to native HTMLAudioElement below if decode fails on a specific browser
+      }
     }
 
-    const peak = this.volume * gain * 0.28;
-    amp.gain.setValueAtTime(0.0001, now);
-    amp.gain.linearRampToValueAtTime(peak, now + Math.min(0.018, dur * 0.2));
-    amp.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+    try {
+      const el = new Audio(url);
+      el.volume = Math.max(0, Math.min(1, this.volume * volumeScale));
+      await el.play();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
 
-    osc.connect(amp);
-    amp.connect(this.ctx.destination);
-    osc.start(now);
-    osc.stop(now + dur + 0.02);
+  _pickRandom(arr) {
+    if (!arr || arr.length === 0) return null;
+    return arr[Math.floor(Math.random() * arr.length)];
   }
 
   /**
-   * Play a Vector coded sound-event cue modulated by mood_config audioParameterMap values.
+   * Play an exact Wwise event name directly from a real RobotAudioKeyFrame
+   * (e.g. "Play__Robot_Vic_Sfx__Scrn_Curious").
    */
-  playCue(cueName, audioParams = {}) {
+  async playWwiseEvent(eventName, volumeScale = 1.0) {
+    if (!this.manifestReady || !this.manifest || !eventName) return false;
+    this.lastCue = eventName.replace(/^Play__/, '');
+    const list = this.manifest.events?.[eventName];
+    if (list && list.length > 0) {
+      return this._playUrl(this._pickRandom(list), volumeScale);
+    }
+    // Fallback strictly to matching real MP3 filenames by keyword from the same event name
+    const lower = eventName.toLowerCase();
+    const cats = this.manifest.categories || {};
+    if (lower.includes('happy') || lower.includes('excited')) return this._playUrl(this._pickRandom(cats.happy), volumeScale);
+    if (lower.includes('angry') || lower.includes('frustrat') || lower.includes('sad')) return this._playUrl(this._pickRandom(cats.angry), volumeScale);
+    if (lower.includes('curious')) return this._playUrl(this._pickRandom(cats.curious), volumeScale);
+    if (lower.includes('surpris') || lower.includes('cliff') || lower.includes('gasp')) return this._playUrl(this._pickRandom(cats.startle), volumeScale);
+    if (lower.includes('purr') || lower.includes('pet')) return this._playUrl(this._pickRandom(cats.pet_purr), volumeScale);
+    if (lower.includes('snore') || lower.includes('sleep')) return this._playUrl(this._pickRandom(cats.sleep_snore), volumeScale);
+    if (lower.includes('blink') || lower.includes('neutral')) return this._playUrl(this._pickRandom(cats.idle), volumeScale);
+    return false;
+  }
+
+  /**
+   * Play a real Vector MP3 cue for a behavior tree trigger.
+   */
+  playCue(cueName, _audioParams = {}) {
     this.lastCue = cueName;
-    if (!this.enabled || !this.ctx || this.ctx.state !== 'running') return;
-
-    const stim = audioParams.Robot_Vic_Stimulation ?? 0.5;
-    const trust = audioParams.Robot_Vic_Held_Trust ?? 0.35;
-    const pitchBoost = 0.88 + stim * 0.28; // matches Vector's stimulation pitch feel
-
-    switch (cueName) {
-      case 'wake_chime':
-        this._tone({ type: 'triangle', f0: 520 * pitchBoost, f1: 780 * pitchBoost, dur: 0.1, delay: 0, gain: 0.9 });
-        this._tone({ type: 'sine', f0: 780 * pitchBoost, f1: 1080 * pitchBoost, dur: 0.14, delay: 0.08, gain: 1.0 });
-        break;
-      case 'chirp_curious':
-        this._tone({ type: 'sine', f0: 420 * pitchBoost, f1: 760 * pitchBoost, dur: 0.13, delay: 0, gain: 0.85 });
-        this._tone({ type: 'triangle', f0: 660 * pitchBoost, f1: 920 * pitchBoost, dur: 0.1, delay: 0.12, gain: 0.6 });
-        break;
-      case 'chirp_greet':
-        this._tone({ type: 'sine', f0: 560 * pitchBoost, f1: 880 * pitchBoost, dur: 0.09, delay: 0, gain: 0.8 });
-        this._tone({ type: 'sine', f0: 820 * pitchBoost, f1: 1120 * pitchBoost, dur: 0.11, delay: 0.09, gain: 0.85 });
-        this._tone({ type: 'triangle', f0: 690 * pitchBoost, f1: 980 * pitchBoost, dur: 0.1, delay: 0.2, gain: 0.7 });
-        break;
-      case 'happy_trill':
-        for (let i = 0; i < 4; i++) {
-          const base = (580 + i * 130) * pitchBoost;
-          this._tone({ type: 'sine', f0: base, f1: base * 1.25, dur: 0.085, delay: i * 0.075, gain: 0.8 });
-        }
-        break;
-      case 'pet_start':
-        this._tone({ type: 'sine', f0: 320 + trust * 120, f1: 460 + trust * 140, dur: 0.18, delay: 0, gain: 0.65 });
-        break;
-      case 'pet_purr':
-        for (let i = 0; i < 3; i++) {
-          this._tone({ type: 'triangle', f0: 145 + i * 8, f1: 120, dur: 0.14, delay: i * 0.15, gain: 0.48 });
-        }
-        this._tone({ type: 'sine', f0: 520 + trust * 160, f1: 680 + trust * 160, dur: 0.18, delay: 0.12, gain: 0.4 });
-        break;
-      case 'ack_chirp':
-        this._tone({ type: 'triangle', f0: 480 * pitchBoost, f1: 720 * pitchBoost, dur: 0.09, delay: 0, gain: 0.8 });
-        break;
-      case 'ack_soft':
-        this._tone({ type: 'sine', f0: 440, f1: 360, dur: 0.14, delay: 0, gain: 0.5 });
-        break;
-      case 'annoyed_grunt':
-        this._tone({ type: 'sawtooth', f0: 240, f1: 145, dur: 0.18, delay: 0, gain: 0.42 });
-        this._tone({ type: 'square', f0: 180, f1: 125, dur: 0.14, delay: 0.16, gain: 0.3 });
-        break;
-      case 'alert_startle':
-        this._tone({ type: 'triangle', f0: 880, f1: 420, dur: 0.11, delay: 0, gain: 0.95 });
-        this._tone({ type: 'sine', f0: 980, f1: 620, dur: 0.12, delay: 0.09, gain: 0.75 });
-        break;
-      case 'obstacle_chirp':
-        this._tone({ type: 'triangle', f0: 420, f1: 300, dur: 0.1, delay: 0, gain: 0.7 });
-        this._tone({ type: 'triangle', f0: 360, f1: 460, dur: 0.1, delay: 0.11, gain: 0.65 });
-        break;
-      case 'dizzy_warble':
-        for (let i = 0; i < 5; i++) {
-          this._tone({
-            type: 'sine',
-            f0: i % 2 === 0 ? 520 : 340,
-            f1: i % 2 === 0 ? 320 : 560,
-            dur: 0.1,
-            delay: i * 0.09,
-            gain: 0.65,
-          });
-        }
-        break;
-      case 'determined_blip':
-        this._tone({ type: 'square', f0: 320 * pitchBoost, f1: 480 * pitchBoost, dur: 0.075, delay: 0, gain: 0.32 });
-        this._tone({ type: 'square', f0: 480 * pitchBoost, f1: 640 * pitchBoost, dur: 0.09, delay: 0.09, gain: 0.35 });
-        break;
-      case 'idle_blip':
-        this._tone({ type: 'sine', f0: 460 * pitchBoost, f1: 560 * pitchBoost, dur: 0.08, delay: 0, gain: 0.38 });
-        break;
-      case 'charger_dock':
-        this._tone({ type: 'sine', f0: 392, f1: 523, dur: 0.12, delay: 0, gain: 0.6 });
-        this._tone({ type: 'sine', f0: 523, f1: 659, dur: 0.16, delay: 0.11, gain: 0.6 });
-        break;
-      case 'sleep_yawn':
-        this._tone({ type: 'sine', f0: 460, f1: 210, dur: 0.42, delay: 0, gain: 0.45 });
-        break;
-      case 'sleep_snore':
-        this._tone({ type: 'triangle', f0: 110, f1: 82, dur: 0.45, delay: 0, gain: 0.25 });
-        break;
-      default:
-        break;
+    if (!this.enabled || !this.manifestReady || !this.manifest) return;
+    const cat = CUE_TO_CATEGORY[cueName] || cueName;
+    const pool = this.manifest.categories?.[cat];
+    const url = this._pickRandom(pool);
+    if (url) {
+      this._playUrl(url, 1.0);
     }
   }
 
@@ -159,13 +169,11 @@ export class AudioCueEngine {
     }
     this.unlock();
 
-    if (voskUrl) {
-      return this._startVosk(voskUrl);
-    }
+    if (voskUrl) return this._startVosk(voskUrl);
 
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SR) {
-      if (this.onVoiceStatus) this.onVoiceStatus('Speech API unavailable — use Vosk WS or buttons');
+      if (this.onVoiceStatus) this.onVoiceStatus('Speech API unavailable — use Vosk WS or triggers');
       return false;
     }
 
@@ -174,7 +182,6 @@ export class AudioCueEngine {
       this.recognition.continuous = true;
       this.recognition.interimResults = true;
       this.recognition.lang = 'en-US';
-
       this.recognition.onresult = (event) => {
         const res = event.results[event.results.length - 1];
         const transcript = (res[0]?.transcript || '').toLowerCase().trim();
@@ -193,7 +200,7 @@ export class AudioCueEngine {
       this.voiceListening = true;
       if (this.onVoiceStatus) this.onVoiceStatus('Listening for "Hey Vector"');
       return true;
-    } catch (e) {
+    } catch (_) {
       if (this.onVoiceStatus) this.onVoiceStatus('Mic permission denied');
       return false;
     }
@@ -225,22 +232,15 @@ export class AudioCueEngine {
 
   _handleTranscript(text, isFinal) {
     if (text.includes('hey vector') || text.includes('vector')) {
-      if (this.onWakeWord) this.onWakeWord();
+      this.onWakeWord?.();
     }
     if (!isFinal) return;
-    if (text.includes('sleep') || text.includes('goodnight') || text.includes('good night')) {
-      this.onVoiceIntent?.('goodnight');
-    } else if (text.includes('quiet') || text.includes('shush') || text.includes('stop')) {
-      this.onVoiceIntent?.('quiet');
-    } else if (text.includes('explore') || text.includes('drive') || text.includes('walk')) {
-      this.onVoiceIntent?.('explore');
-    } else if (text.includes('good boy') || text.includes('good robot') || text.includes('happy')) {
-      this.onVoiceIntent?.('praise');
-    } else if (text.includes('cube') || text.includes('play')) {
-      this.onVoiceIntent?.('cube');
-    } else if (text.includes('bad')) {
-      this.onVoiceIntent?.('scold');
-    }
+    if (text.includes('sleep') || text.includes('goodnight') || text.includes('good night')) this.onVoiceIntent?.('goodnight');
+    else if (text.includes('quiet') || text.includes('shush') || text.includes('stop')) this.onVoiceIntent?.('quiet');
+    else if (text.includes('explore') || text.includes('drive') || text.includes('walk')) this.onVoiceIntent?.('explore');
+    else if (text.includes('good boy') || text.includes('good robot') || text.includes('happy')) this.onVoiceIntent?.('praise');
+    else if (text.includes('cube') || text.includes('play')) this.onVoiceIntent?.('cube');
+    else if (text.includes('bad')) this.onVoiceIntent?.('scold');
   }
 
   stopVoice() {
@@ -254,5 +254,14 @@ export class AudioCueEngine {
       this.voskSocket = null;
     }
     if (this.onVoiceStatus) this.onVoiceStatus('Voice off');
+  }
+
+  getStats() {
+    return {
+      ready: this.manifestReady,
+      totalFiles: this.manifest?.totalConverted ?? 0,
+      lastCue: this.lastCue,
+      lastFile: this.lastFile,
+    };
   }
 }

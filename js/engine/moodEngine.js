@@ -38,26 +38,53 @@ export class MoodEngine {
     this.lastEventName = 'Init';
     this.onTransition = null;
     this.onEvent = null;
+    this.emotionEvents = { ...EMOTION_EVENTS };
+    this.decayGraphs = { ...MOOD_CONFIG.decayGraphs };
+    this.valueRanges = { ...MOOD_CONFIG.valueRanges };
+    this.defaultRepetitionPenalty = MOOD_CONFIG.defaultRepetitionPenalty;
 
     for (const type of MOOD_CONFIG.emotionTypes) {
       this.anchors[type] = { value: this.values[type], time: 0 };
     }
   }
 
+  applyRealConfigs(realConfigs) {
+    if (!realConfigs) return;
+    if (realConfigs.emotionEvents && Object.keys(realConfigs.emotionEvents).length > 0) {
+      this.emotionEvents = { ...this.emotionEvents, ...realConfigs.emotionEvents };
+    }
+    if (realConfigs.moodConfig) {
+      const mc = realConfigs.moodConfig;
+      if (Array.isArray(mc.decayGraphs)) {
+        for (const g of mc.decayGraphs) {
+          this.decayGraphs[g.emotionType] = { graphType: g.graphType, nodes: g.nodes };
+        }
+      }
+      if (Array.isArray(mc.valueRanges)) {
+        for (const vr of mc.valueRanges) {
+          this.valueRanges[vr.emotionType] = { min: vr.min, max: vr.max };
+        }
+      }
+      if (mc.defaultRepetitionPenalty?.nodes) {
+        this.defaultRepetitionPenalty = mc.defaultRepetitionPenalty.nodes;
+      }
+    }
+  }
+
   _clamp(type, val) {
-    const range = MOOD_CONFIG.valueRanges[type] || { min: -1.0, max: 1.0 };
+    const range = this.valueRanges[type] || { min: -1.0, max: 1.0 };
     return Math.max(range.min, Math.min(range.max, val));
   }
 
   triggerEmotionEvent(eventName, scale = 1.0) {
-    const def = EMOTION_EVENTS[eventName];
+    const def = this.emotionEvents[eventName];
     if (!def) return;
 
     const now = this.elapsed_s;
     let penalty = 1.0;
     if (this.lastEventTime[eventName] !== undefined) {
       const dtSinceLast = now - this.lastEventTime[eventName];
-      const curve = def.repetitionPenalty || MOOD_CONFIG.defaultRepetitionPenalty;
+      const curve = def.repetitionPenalty || this.defaultRepetitionPenalty;
       penalty = Math.max(0, Math.min(1, evalCurve(curve, dtSinceLast)));
     }
     this.lastEventTime[eventName] = now;

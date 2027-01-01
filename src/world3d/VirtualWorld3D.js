@@ -246,9 +246,15 @@ export class VirtualWorld3D {
     }
 
     if (this.faceTex) this.faceTex.needsUpdate = true;
-    this.camera.position.x += (this.pose.x * 0.45 + 1.35 - this.camera.position.x) * Math.min(1, dt * 3);
-    this.camera.position.z += (this.pose.z * 0.45 + 2.05 - this.camera.position.z) * Math.min(1, dt * 3);
-    this.camera.lookAt(this.pose.x * 0.65, 0.14, this.pose.z * 0.65);
+    const focusX = this.pose.x * 0.65;
+    const focusZ = this.pose.z * 0.65;
+    const targetCamX = focusX + Math.sin(this.orbit.yaw) * Math.cos(this.orbit.pitch) * this.orbit.dist;
+    const targetCamY = Math.sin(this.orbit.pitch) * this.orbit.dist;
+    const targetCamZ = focusZ + Math.cos(this.orbit.yaw) * Math.cos(this.orbit.pitch) * this.orbit.dist;
+    this.camera.position.x += (targetCamX - this.camera.position.x) * Math.min(1, dt * 6);
+    this.camera.position.y += (targetCamY - this.camera.position.y) * Math.min(1, dt * 6);
+    this.camera.position.z += (targetCamZ - this.camera.position.z) * Math.min(1, dt * 6);
+    this.camera.lookAt(focusX, 0.14, focusZ);
     this.renderer.render(this.scene, this.camera);
   }
 }

@@ -1,12 +1,7 @@
 /**
  * MoodManager.js
- * Loads real mood_config.json + all 11 real emotionevents/*.json from ./assets/config/.
- * Implements exact TimeRatio & ValueSlope decay curves and per-event repetition penalties.
+ * Driven strictly by vector_engine_bundle.json (mood_config.json + all 11 emotionevents/*.json).
  */
-
-function stripComments(txt) {
-  return txt.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1');
-}
 
 function evalCurve(nodes, x) {
   if (!nodes || nodes.length === 0) return 0;
@@ -21,13 +16,6 @@ function evalCurve(nodes, x) {
   }
   return nodes[nodes.length - 1].y;
 }
-
-const EVENT_FILES = [
-  'action_events.json', 'charger_events.json', 'cliff_events.json',
-  'cube_events.json', 'face_events.json', 'game_events.json',
-  'interaction_events.json', 'reaction_events.json', 'system_events.json',
-  'utility_events.json', 'voice_events.json',
-];
 
 export const EMOTION_TYPES = ['Happy', 'Confident', 'Social', 'Stimulated', 'Trust'];
 
@@ -55,13 +43,9 @@ export class MoodManager {
     }
   }
 
-  async load() {
-    const fetchJson = async (url) => {
-      const r = await fetch(url);
-      if (!r.ok) return null;
-      return JSON.parse(stripComments(await r.text()));
-    };
-    const mc = await fetchJson('./assets/config/mood_config.json');
+  initFromBundle(bundle) {
+    if (!bundle) return;
+    const mc = bundle.moodConfig;
     if (mc) {
       for (const g of mc.decayGraphs || []) {
         this.decayGraphs[g.emotionType] = { graphType: g.graphType, nodes: g.nodes };
@@ -73,18 +57,9 @@ export class MoodManager {
         this.defaultPenalty = mc.defaultRepetitionPenalty.nodes;
       }
     }
-    await Promise.all(
-      EVENT_FILES.map(async (fn) => {
-        const d = await fetchJson(`./assets/config/emotionevents/${fn}`);
-        if (!d) return;
-        for (const ev of d.emotionEvents || []) {
-          this.events[ev.name] = {
-            affectors: ev.emotionAffectors || [],
-            repetitionPenalty: ev.repetitionPenalty?.nodes || null,
-          };
-        }
-      })
-    );
+    if (bundle.emotionEvents) {
+      this.events = bundle.emotionEvents;
+    }
     this.ready = true;
   }
 
@@ -103,7 +78,7 @@ export class MoodManager {
       penalty = Math.max(0, Math.min(1, evalCurve(def.repetitionPenalty || this.defaultPenalty, dt)));
     }
     this.lastEventTime[name] = now;
-    for (const aff of def.affectors) {
+    for (const aff of def.affectors || []) {
       const t = aff.emotionType;
       if (!(t in this.values)) continue;
       const d = aff.value * penalty * scale;

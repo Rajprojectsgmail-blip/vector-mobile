@@ -1,19 +1,12 @@
 /**
  * src/main.js — 100% Authentic Anki Vector Mobile Port entry point.
- * Connects:
- *   - ProceduralFaceRenderer (184x96 native OLED, 25-param model)
- *   - AnimationStreamer (30ms native tick, all 6 real tracks + AnimationGroupChooser)
- *   - WwiseWebPlayer (1,171 real extracted MP3 clips, ZERO oscillators)
- *   - MoodManager (real mood_config.json + 11 emotionevents/*.json)
- *   - StimulationEngine (LowStim / MedStim / HighStim / Frustrated)
- *   - IntentRouter (real user_intent_map.json)
- *   - BehaviorTreeRuntime (modeSelector + globalInterruptions + highLevelAI JSONs)
- *   - MobileSensors (Camera + iOS Gyroscope/IMU + Vosk/Web Speech)
- *   - Esp32Bridge (bidirectional WS: drive mm/s, head rad, lift mm, 3 RGB LEDs <-> telemetry)
- *   - VirtualWorld3D (Three.js desk driven 100% by BehaviorTreeRuntime + AnimationStreamer)
+ * Loads ./assets/config/vector_engine_bundle.json (all 361 behaviors, 54 emotion events,
+ * 520 animation triggers, mood_config, eye_color_config, user_intent_map, features,
+ * vision_config, illuminationClassifier) + ./assets/audio/wwise_engine_db.json (real HIRC BNKs)
+ * + ./assets/animations/ + ./assets/animationGroups/ + ./assets/sprites/ + ./assets/vision/dnn_models/.
  */
 
-import { ProceduralFaceRenderer, OFFICIAL_EYE_HUES, loadEyeColorPresets } from './face/ProceduralFaceRenderer.js';
+import { ProceduralFaceRenderer, OFFICIAL_EYE_HUES } from './face/ProceduralFaceRenderer.js';
 import { AnimationStreamer } from './anim/AnimationStreamer.js';
 import { WwiseWebPlayer } from './audio/WwiseWebPlayer.js';
 import { MoodManager, EMOTION_TYPES } from './ai/MoodManager.js';
@@ -31,7 +24,6 @@ const world3dStateBadge = document.getElementById('world3d-state-badge');
 const settingsDrawer = document.getElementById('settings-drawer');
 const miniToast = document.getElementById('mini-toast');
 
-// Instantiate subsystems
 const face = new ProceduralFaceRenderer(faceCanvas);
 const audio = new WwiseWebPlayer();
 const anim = new AnimationStreamer({ faceRenderer: face, audioPlayer: audio });
@@ -51,13 +43,38 @@ const bt = new BehaviorTreeRuntime({
 });
 const world3d = new VirtualWorld3D(world3dContainer, faceCanvas, hal);
 
-// Load real JSON configs from ./assets/config/
-Promise.all([mood.load(), intents.load(), bt.loadTreeConfigs()]);
+const eyeColorSelect = document.getElementById('select-eye-color');
 
-// Bidirectional ESP32 sensor telemetry -> BehaviorTreeRuntime
+// Load full authentic engine bundle from kercre123/victor
+fetch('./assets/config/vector_engine_bundle.json')
+  .then((r) => (r.ok ? r.json() : null))
+  .then(async (bundle) => {
+    if (!bundle) return;
+    mood.initFromBundle(bundle);
+    intents.initFromBundle(bundle);
+    bt.initFromBundle(bundle);
+    await sensors.initFromBundle(bundle);
+
+    if (bundle.eyeColors) {
+      eyeColorSelect.innerHTML = '';
+      for (const [key, v] of Object.entries(bundle.eyeColors)) {
+        const label = key.toLowerCase().replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+        OFFICIAL_EYE_HUES[key] = { label, hue: Number(v.Hue), sat: Number(v.Saturation) };
+        const opt = document.createElement('option');
+        opt.value = key;
+        opt.textContent = label;
+        eyeColorSelect.appendChild(opt);
+      }
+      if (OFFICIAL_EYE_HUES.TIP_OVER_TEAL) {
+        eyeColorSelect.value = 'TIP_OVER_TEAL';
+        face.setHuePreset('TIP_OVER_TEAL');
+      }
+    }
+  })
+  .catch((e) => console.error('Engine bundle load error:', e));
+
 hal.onTelemetry = (msg) => bt.injectEsp32Telemetry(msg);
 
-// Toast helper
 let toastTimer = null;
 function showToast(text) {
   miniToast.textContent = text;
@@ -66,29 +83,12 @@ function showToast(text) {
   toastTimer = setTimeout(() => miniToast.classList.remove('show'), 1800);
 }
 
-// Eye color presets loaded dynamically from ./assets/config/eye_color_config.json
-const eyeColorSelect = document.getElementById('select-eye-color');
-loadEyeColorPresets().then((presets) => {
-  Object.assign(OFFICIAL_EYE_HUES, presets);
-  eyeColorSelect.innerHTML = '';
-  for (const [key, p] of Object.entries(OFFICIAL_EYE_HUES)) {
-    const opt = document.createElement('option');
-    opt.value = key;
-    opt.textContent = p.label;
-    eyeColorSelect.appendChild(opt);
-  }
-  if (OFFICIAL_EYE_HUES.TIP_OVER_TEAL) {
-    eyeColorSelect.value = 'TIP_OVER_TEAL';
-    face.setHuePreset('TIP_OVER_TEAL');
-  }
-});
 eyeColorSelect.addEventListener('change', () => {
   face.setHuePreset(eyeColorSelect.value);
   const chosen = OFFICIAL_EYE_HUES[eyeColorSelect.value];
   if (chosen) showToast(chosen.label);
 });
 
-// Live mood telemetry bars
 const moodBarsContainer = document.getElementById('mood-bars');
 const moodBarRefs = {};
 for (const type of EMOTION_TYPES) {
@@ -102,23 +102,24 @@ for (const type of EMOTION_TYPES) {
   };
 }
 
-// Sensor status wiring
 let camStatus = 'Camera off';
 let voiceStatus = 'Voice off';
 const sensorStatusEl = document.getElementById('sensor-status');
+const visionReadoutEl = document.getElementById('vision-readout');
 const refreshSensorStatus = () => { sensorStatusEl.textContent = `${camStatus} · ${voiceStatus}`; };
 sensors.onCamStatus = (s) => { camStatus = s; refreshSensorStatus(); };
 sensors.onVoiceStatus = (s) => { voiceStatus = s; refreshSensorStatus(); };
-sensors.onShake = () => { bt.triggerShake(); showToast('Shaken!'); };
+sensors.onShake = (mag) => { bt.triggerShake(mag); showToast('Shaken!'); };
 sensors.onTilt = (gx, gy) => {
-  if (!isPointerDown && !sensors.vision.faceVisible) face.setGazeTarget(gx, gy);
+  if (!isPointerDown && !sensors.vision.faceVisible && !sensors.vision.personDetected) {
+    face.setGazeTarget(gx, gy);
+  }
 };
 sensors.onWakeWord = () => { bt.triggerWakeWord(); showToast('Hey Vector!'); };
 sensors.onUtterance = (txt) => {
   if (bt.handleVoiceText(txt)) showToast(`Intent: ${txt}`);
 };
 
-// ESP32 UI wiring
 const espStatusEl = document.getElementById('esp-status');
 const espConnectBtn = document.getElementById('btn-esp-connect');
 hal.onStatus = (status, url) => {
@@ -141,7 +142,6 @@ hal.onStatus = (status, url) => {
   }
 };
 
-// Drawer & 3D World toggles
 document.getElementById('btn-settings-toggle').addEventListener('click', () => {
   audio.unlock();
   settingsDrawer.classList.toggle('hidden');
@@ -167,21 +167,21 @@ toggle3dBtn.addEventListener('click', () => set3DWorld(!world3d.active));
 document.getElementById('btn-world3d-close').addEventListener('click', () => set3DWorld(false));
 document.getElementById('btn-world3d-reset').addEventListener('click', () => world3d.resetPose());
 
-// Audio toggle
 const toggleSoundBtn = document.getElementById('btn-toggle-sound');
 toggleSoundBtn.addEventListener('click', () => {
   audio.unlock();
   audio.enabled = !audio.enabled;
   toggleSoundBtn.textContent = audio.enabled ? 'Audio: ON' : 'Audio: OFF';
   toggleSoundBtn.classList.toggle('btn-active', audio.enabled);
-  if (audio.enabled) audio.playCategory('ack_chirp');
+  if (audio.enabled) {
+    audio.playEvent('Play__Robot_Vic_Sfx__Wake_Word_Success', { stimulated: mood.values.Stimulated });
+  }
 });
 
 document.getElementById('chk-scanlines').addEventListener('change', (e) => { face.scanlines = e.target.checked; });
 document.getElementById('chk-glow').addEventListener('change', (e) => { face.glow = e.target.checked; });
 document.getElementById('chk-autodrive').addEventListener('change', (e) => { bt.autonomousDrive = e.target.checked; });
 
-// Camera & Voice buttons
 const camBtn = document.getElementById('btn-toggle-camera');
 const camPreview = document.getElementById('camera-preview');
 camBtn.addEventListener('click', async () => {
@@ -202,33 +202,41 @@ micBtn.addEventListener('click', () => {
   micBtn.classList.toggle('btn-active', on);
 });
 
-// Behavior trigger chips
+const testTfliteBtn = document.getElementById('btn-test-tflite');
+if (testTfliteBtn) {
+  testTfliteBtn.addEventListener('click', async () => {
+    visionReadoutEl.textContent = 'Running Vector TFLite WASM models…';
+    const res = await sensors.visionEngine.selfTestTflite();
+    visionReadoutEl.textContent = res;
+    showToast(res.startsWith('TFLite verified') ? 'TFLite OK!' : 'TFLite check');
+  });
+}
+
 document.querySelectorAll('[data-trigger]').forEach((btn) => {
   btn.addEventListener('click', () => {
     audio.unlock();
     const t = btn.getAttribute('data-trigger');
     switch (t) {
       case 'wake': bt.triggerWakeWord(); showToast('Hey Vector!'); break;
-      case 'explore': bt.triggerIntent('explore_start'); showToast('Exploring'); break;
-      case 'cube': bt.triggerIntent('play_anytrick'); showToast('Playing with cube'); break;
-      case 'happy': bt.triggerIntent('imperative_praise'); showToast('Happy!'); break;
-      case 'scold': bt.triggerIntent('imperative_scold'); showToast('Annoyed'); break;
+      case 'explore': bt.triggerVoiceIntent('intent_explore_start'); showToast('Exploring'); break;
+      case 'cube': bt.triggerVoiceIntent('intent_play_anytrick'); showToast('Playing with cube'); break;
+      case 'happy': bt.triggerVoiceIntent('intent_imperative_praise'); showToast('Praise'); break;
+      case 'scold': bt.triggerVoiceIntent('intent_imperative_abuse'); showToast('Scold'); break;
       case 'cliff': bt.triggerCliff(); showToast('Cliff react!'); break;
       case 'obstacle': bt.triggerObstacle(); showToast('Obstacle react'); break;
-      case 'shake': bt.triggerShake(); showToast('Shaken!'); break;
+      case 'shake': bt.triggerShake(22500); showToast('Shaken!'); break;
       case 'charger':
         bt.setOnCharger(!bt.sensors.onCharger);
         showToast(bt.sensors.onCharger ? 'On charger' : 'Off charger');
         break;
       case 'sleep':
         bt.toggleSleep();
-        showToast(bt.mode === 'SleepCycle' ? 'Sleeping' : 'Awake');
+        showToast(bt.sensors.manualSleep ? 'Sleeping' : 'Awake');
         break;
     }
   });
 });
 
-// ESP32 connect
 const espInput = document.getElementById('input-esp-url');
 espConnectBtn.addEventListener('click', () => {
   if (hal.status === 'connected' || hal.status === 'connecting') hal.disconnect();
@@ -236,7 +244,6 @@ espConnectBtn.addEventListener('click', () => {
   else showToast('Enter ws://<ESP32_IP>:<PORT>');
 });
 
-// Direct touch gestures on face (drag = gaze, hold = pet, double-tap = Hey Vector)
 let isPointerDown = false;
 let lastTap = 0;
 let petTimer = null;
@@ -252,7 +259,7 @@ faceCanvas.addEventListener('pointerdown', () => {
   lastTap = now;
   clearTimeout(petTimer);
   petTimer = setTimeout(() => {
-    if (isPointerDown) { bt.setPetting(true); showToast('Purring…'); }
+    if (isPointerDown) { bt.setPetting(true); showToast('Petting…'); }
   }, 260);
 });
 
@@ -271,7 +278,6 @@ const releasePointer = () => {
 window.addEventListener('pointerup', releasePointer);
 window.addEventListener('pointercancel', releasePointer);
 
-// One-tap iOS/Android Wake Vector permission overlay
 const startOverlay = document.getElementById('start-overlay');
 const dismissOverlay = () => {
   startOverlay.classList.add('fade-out');
@@ -301,7 +307,6 @@ window.addEventListener('resize', () => {
   world3d.resize();
 });
 
-// Telemetry UI updater
 const btBranchEl = document.getElementById('bt-branch');
 const btBehaviorEl = document.getElementById('bt-behavior');
 const btMoodEl = document.getElementById('bt-mood');
@@ -319,6 +324,13 @@ function updateTelemetry(nowMs) {
   const animTag = anim.activeClipName ? ` · ${anim.activeClipName}` : '';
   world3dStateBadge.textContent = `${bt.behavior} · ${sm}${animTag}`;
 
+  if (visionReadoutEl) {
+    const v = sensors.vision;
+    visionReadoutEl.textContent = sensors.camActive
+      ? `Illum: ${v.illuminationState} (${(v.illumProb * 100).toFixed(0)}%) · Person: ${v.personDetected ? 'YES' : 'no'} · Hand: ${v.handDetected ? 'YES' : 'no'}${v.topObjectLabel ? ` · Obj: ${v.topObjectLabel}` : ''}`
+      : sensors.visionEngine.tfliteStatus;
+  }
+
   for (const t of EMOTION_TYPES) {
     const val = mood.values[t];
     const r = mood.valueRanges[t] || { min: -1, max: 1 };
@@ -328,7 +340,6 @@ function updateTelemetry(nowMs) {
   }
 }
 
-// Main 60 FPS loop (AnimationStreamer runs its native 30ms keyframe tick internally)
 let lastFrame = performance.now();
 function loop(nowMs) {
   const dt = Math.min(0.05, Math.max(0.001, (nowMs - lastFrame) / 1000));
@@ -341,7 +352,7 @@ function loop(nowMs) {
 
   mood.update(dt);
   bt.update(dt);
-  anim.update(dt, stimulation.getSimpleMood());
+  anim.update(dt, { simpleMood: stimulation.getSimpleMood(), stimulated: mood.values.Stimulated });
   face.update(dt);
   face.render();
   if (world3d.active) world3d.update(dt);

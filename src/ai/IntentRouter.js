@@ -1,12 +1,9 @@
 /**
  * IntentRouter.js
- * Routes voice & text commands strictly via the real imported user_intent_map.json
- * from kercre123/victor/resources/config/engine/behaviorComponent/user_intent_map.json.
+ * Strictly driven by vector_engine_bundle.json -> userIntentMap:
+ *   - simple_voice_responses (exact cloud_intent -> anim_group, emotion_event, active_feature)
+ *   - user_intent_map (cloud_intent -> official user_intent)
  */
-
-function stripComments(txt) {
-  return txt.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1');
-}
 
 export class IntentRouter {
   constructor() {
@@ -15,56 +12,65 @@ export class IntentRouter {
     this.ready = false;
   }
 
-  async load() {
-    try {
-      const res = await fetch('./assets/config/user_intent_map.json');
-      if (!res.ok) return;
-      const d = JSON.parse(stripComments(await res.text()));
-      this.map = d.user_intent_map || [];
-      this.simpleResponses = d.simple_voice_responses || [];
-      this.ready = true;
-    } catch (_) {}
+  initFromBundle(bundle) {
+    const uim = bundle?.userIntentMap;
+    if (!uim) return;
+    this.map = uim.user_intent_map || [];
+    this.simpleResponses = uim.simple_voice_responses || [];
+    this.ready = true;
   }
 
   /**
-   * Resolve a spoken phrase into an official Vector user_intent identifier.
+   * Maps natural spoken English phrases to official Vector cloud_intent / user_intent
+   * entries present in user_intent_map.json, returning exact anim_group & emotion_event.
    */
   routeUtterance(rawText) {
     const t = (rawText || '').toLowerCase().trim();
     if (!t) return null;
 
-    if (t.includes('good night') || t.includes('goodnight') || t.includes('go to sleep') || t.includes('sleep')) {
-      return { user_intent: 'imperative_sleep', emotion_event: 'RespondToGoodNight' };
-    }
-    if (t.includes('quiet') || t.includes('shush') || t.includes('shut up') || t.includes('stop')) {
-      return { user_intent: 'imperative_quiet', emotion_event: 'BeQuietVoiceCommand' };
-    }
-    if (t.includes('explore') || t.includes('look around') || t.includes('walk')) {
-      return { user_intent: 'explore_start', emotion_event: 'RespondToShortVoiceCommand' };
-    }
-    if (t.includes('come here') || t.includes('forward')) {
-      return { user_intent: 'imperative_come', emotion_event: 'RespondToShortVoiceCommand' };
-    }
-    if (t.includes('good robot') || t.includes('good boy') || t.includes('praise') || t.includes('love you')) {
-      return { user_intent: 'imperative_praise', emotion_event: 'FistBumpSuccess' };
-    }
-    if (t.includes('bad robot') || t.includes('scold') || t.includes('no')) {
-      return { user_intent: 'imperative_scold', emotion_event: 'RespondToAbuseVoiceCommand' };
-    }
-    if (t.includes('cube') || t.includes('play') || t.includes('wheelie')) {
-      return { user_intent: 'play_anytrick', emotion_event: 'RespondToShortVoiceCommand' };
-    }
-    if (t.includes('hello') || t.includes('hi vector')) {
-      return { user_intent: 'greeting_hello', emotion_event: 'RespondToShortVoiceCommand' };
-    }
+    // Derive cloud_intent from utterance
+    let cloudIntent = null;
+    if (t.includes('good night') || t.includes('goodnight') || t.includes('sleep')) cloudIntent = 'intent_greeting_goodnight';
+    else if (t.includes('good morning')) cloudIntent = 'intent_greeting_goodmorning';
+    else if (t.includes('goodbye') || t.includes('bye')) cloudIntent = 'intent_greeting_goodbye';
+    else if (t.includes('hello') || t.includes('hi')) cloudIntent = 'intent_greeting_hello';
+    else if (t.includes('shut up') || t.includes('quiet') || t.includes('be quiet')) cloudIntent = 'intent_imperative_quiet';
+    else if (t.includes('explore') || t.includes('look around')) cloudIntent = 'intent_explore_start';
+    else if (t.includes('come here')) cloudIntent = 'intent_imperative_come';
+    else if (t.includes('forward')) cloudIntent = 'intent_imperative_forward';
+    else if (t.includes('backward') || t.includes('back up')) cloudIntent = 'intent_imperative_backup';
+    else if (t.includes('turn left')) cloudIntent = 'intent_imperative_turnleft';
+    else if (t.includes('turn right')) cloudIntent = 'intent_imperative_turnright';
+    else if (t.includes('turn around')) cloudIntent = 'intent_imperative_turnaround';
+    else if (t.includes('dance')) cloudIntent = 'intent_imperative_dance';
+    else if (t.includes('good boy') || t.includes('good robot') || t.includes('love you') || t.includes('praise')) cloudIntent = 'intent_imperative_praise';
+    else if (t.includes('bad') || t.includes('scold')) cloudIntent = 'intent_imperative_abuse';
+    else if (t.includes('cube') || t.includes('play') || t.includes('wheelie')) cloudIntent = 'intent_play_anytrick';
 
-    // Fallback: match against real user_intent_map.json keywords
-    for (const entry of this.map) {
-      const ui = (entry.user_intent || '').replace(/_/g, ' ');
-      if (ui && t.includes(ui)) {
-        return { user_intent: entry.user_intent, emotion_event: 'RespondToShortVoiceCommand' };
+    if (!cloudIntent) {
+      // Match directly against user_intent strings from user_intent_map.json
+      for (const entry of this.map) {
+        const phrase = (entry.user_intent || '').replace(/_/g, ' ');
+        if (phrase && t.includes(phrase)) {
+          cloudIntent = entry.cloud_intent;
+          break;
+        }
       }
     }
-    return null;
+    if (!cloudIntent) return null;
+
+    return this.resolveCloudIntent(cloudIntent);
+  }
+
+  resolveCloudIntent(cloudIntent) {
+    const simple = this.simpleResponses.find((s) => s.cloud_intent === cloudIntent);
+    const mapped = this.map.find((m) => m.cloud_intent === cloudIntent);
+    return {
+      cloud_intent: cloudIntent,
+      user_intent: mapped?.user_intent || cloudIntent.replace(/^intent_/, ''),
+      anim_group: simple?.response?.anim_group || null,
+      emotion_event: simple?.response?.emotion_event || 'RespondToShortVoiceCommand',
+      active_feature: simple?.response?.active_feature || null,
+    };
   }
 }

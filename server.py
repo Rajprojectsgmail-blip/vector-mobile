@@ -16,6 +16,8 @@ class ModuleHandler(http.server.SimpleHTTPRequestHandler):
         ".mjs": "application/javascript",
         ".css": "text/css",
         ".json": "application/json",
+        ".wasm": "application/wasm",
+        ".tflite": "application/octet-stream",
     }
 
     def end_headers(self):
@@ -23,9 +25,13 @@ class ModuleHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
+class ReusableTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
 if __name__ == "__main__":
     os.chdir(os.path.dirname(os.path.abspath(__file__)))
-    with socketserver.TCPServer(("0.0.0.0", PORT), ModuleHandler) as httpd:
+    with ReusableTCPServer(("0.0.0.0", PORT), ModuleHandler) as httpd:
         print(f"Vector Mobile running at http://localhost:{PORT}")
         try:
             httpd.serve_forever()

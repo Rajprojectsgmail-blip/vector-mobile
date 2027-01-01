@@ -116,8 +116,25 @@ export class ProceduralFaceRenderer {
     this.keyframeActiveTimer = 0;
     this.isSleeping = false;
     this.time_s = 0;
+    this.spriteOverlay = null; // { img, expireAt }
+    this.spriteCache = new Map();
 
     this.resize();
+  }
+
+  showSpriteUrl(url, durationMs = 120) {
+    if (!url) return;
+    let img = this.spriteCache.get(url);
+    if (!img) {
+      img = new Image();
+      img.src = url;
+      this.spriteCache.set(url, img);
+    }
+    this.spriteOverlay = { img, expireAt: performance.now() + Math.max(50, durationMs) };
+  }
+
+  clearSprite() {
+    this.spriteOverlay = null;
   }
 
   resize() {
@@ -272,6 +289,13 @@ export class ProceduralFaceRenderer {
     ctx.fillRect(0, 0, W, H);
 
     const scale = Math.min(W / FACE_WIDTH, H / FACE_HEIGHT) * 0.84;
+    if (this.spriteOverlay && performance.now() < this.spriteOverlay.expireAt && this.spriteOverlay.img.complete) {
+      const sw = FACE_WIDTH * scale;
+      const sh = FACE_HEIGHT * scale;
+      ctx.drawImage(this.spriteOverlay.img, (W - sw) / 2, (H - sh) / 2, sw, sh);
+      return;
+    }
+
     const look = this._lookAt();
     const kfWeight = this.keyframeActiveTimer > 0 ? 0.35 : 0.9;
 

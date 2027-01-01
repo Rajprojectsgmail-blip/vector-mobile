@@ -1,25 +1,24 @@
 /**
  * AnimationStreamer.js
- * Runs Vector's native 30ms keyframe tick (~33.33 Hz) across ALL 6 synchronized tracks
- * extracted directly from kercre123/victor-animation-assets:
- *   (a) ProceduralFaceKeyFrame   -> ProceduralFaceRenderer
- *   (b) HeadAngleKeyFrame        -> -22° to +45°
- *   (c) LiftHeightKeyFrame       -> 32mm to 92mm
- *   (d) BodyMotionKeyFrame       -> left/right wheel speed mm/s & arc radius_mm
- *   (e) RobotAudioKeyFrame       -> WwiseWebPlayer (real MP3 clips only)
- *   (f) BackpackLightsKeyFrame   -> 3 RGB LEDs (Front, Middle, Back)
- *
- * Includes AnimationGroupChooser using mood weights & cooldowns from the 637 imported
- * animationGroups/*.json files.
+ * Native 30ms (~33.33 Hz) multi-track animation streamer driving ALL real tracks
+ * from ./assets/animations/clips/*.json + ./assets/animationGroups/ +
+ * ./assets/config/AnimationTriggerMap.json + ./assets/sprites/sprites_manifest.json:
+ *   1. ProceduralFaceKeyFrame -> ProceduralFaceRenderer
+ *   2. FaceAnimationKeyFrame  -> Real Vector PNG sprite sequences on 184x96 OLED
+ *   3. HeadAngleKeyFrame      -> -22° to +45°
+ *   4. LiftHeightKeyFrame     -> 32mm to 92mm
+ *   5. BodyMotionKeyFrame     -> mm/s & arc radius_mm
+ *   6. RobotAudioKeyFrame     -> Exact Wwise Event -> WwiseWebPlayer (with real Stim_01..04 switch!)
+ *   7. BackpackLightsKeyFrame -> 3 RGB LEDs
  */
 
 const TICK_MS = 30;
-const AXLE_HALF_MM = 24.0; // Vector tread center-to-center half-width (~48mm total)
+const AXLE_HALF_MM = 24.0;
 
 export class AnimationGroupChooser {
   constructor() {
     this.groups = {};
-    this.cooldowns = new Map(); // animName -> readyTime_s
+    this.cooldowns = new Map();
     this.ready = false;
     this.totalGroups = 0;
   }
@@ -48,13 +47,18 @@ export class AnimationGroupChooser {
       if (now_s < cdUntil) continue;
       const w = Number(entry.Weight) || 0;
       if (w <= 0) continue;
-      // Exact mood matching boost: prefer matching SimpleMood over Default
-      const moodFactor = entry.Mood === mood ? 3.0 : entry.Mood === 'Default' ? 1.0 : 0.35;
+      const moodFactor = entry.Mood === mood ? 4.0 : entry.Mood === 'Default' ? 1.0 : 0.2;
       const effW = w * moodFactor;
       candidates.push({ entry, effW });
       totalWeight += effW;
     }
-    if (candidates.length === 0) return null;
+    if (candidates.length === 0) {
+      // Fallback ignore cooldowns if all clips in group are cooling down
+      for (const entry of grp.anims) {
+        if (!validClipSet || validClipSet.has(entry.Name)) return entry.Name;
+      }
+      return null;
+    }
 
     let r = Math.random() * totalWeight;
     for (const c of candidates) {
@@ -78,6 +82,8 @@ export class AnimationStreamer {
     this.clipsManifest = null;
     this.validClipSet = new Set();
     this.clipCache = new Map();
+    this.spritesManifest = null;
+    this.triggerMap = {};
     this.ready = false;
 
     this.activeClipName = null;
@@ -88,17 +94,15 @@ export class AnimationStreamer {
     this.loop = false;
     this.firedAudio = new Set();
 
-    // Live synchronized actuator outputs from all 6 tracks
     this.state = {
       head_rad: null,
       lift_mm: null,
       left_mmps: null,
       right_mmps: null,
-      leds: [[0, 217, 163], [0, 217, 163], [0, 217, 163]], // Front, Middle, Back (0..255)
+      leds: [[0, 217, 163], [0, 217, 163], [0, 217, 163]],
       hasLedFrame: false,
     };
 
-    this.triggerMap = {};
     this._init();
   }
 
@@ -108,13 +112,17 @@ export class AnimationStreamer {
       fetch('./assets/config/AnimationTriggerMap.json')
         .then((r) => (r.ok ? r.json() : null))
         .then((d) => {
-          if (!d) return;
-          for (const pair of d.Pairs || []) {
+          const pairs = Array.isArray(d) ? d : d?.Pairs || [];
+          for (const pair of pairs) {
             if (pair.CladEvent && pair.AnimName) {
               this.triggerMap[pair.CladEvent] = pair.AnimName;
             }
           }
         })
+        .catch(() => {}),
+      fetch('./assets/sprites/sprites_manifest.json')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => { this.spritesManifest = d; })
         .catch(() => {}),
       fetch('./assets/animations/animations_manifest.json')
         .then((r) => (r.ok ? r.json() : null))
@@ -137,6 +145,12 @@ export class AnimationStreamer {
     return this.playClip(groupOrAnim, opts);
   }
 
+  async playGroup(groupName, mood = 'Default', opts = {}) {
+    const pick = this.groupChooser.choose(groupName, mood, performance.now() / 1000, this.validClipSet);
+    if (pick) return this.playClip(pick, opts);
+    return false;
+  }
+
   async _fetchClip(name) {
     if (this.clipCache.has(name)) return this.clipCache.get(name);
     const info = this.clipsManifest?.clips?.[name];
@@ -153,27 +167,14 @@ export class AnimationStreamer {
     }
   }
 
-  async playGroup(groupName, mood = 'Default', { loop = false } = {}) {
-    const pick = this.groupChooser.choose(groupName, mood, performance.now() / 1000, this.validClipSet);
-    if (pick) return this.playClip(pick, { loop });
-    return false;
-  }
-
-  async playCategory(category, { loop = false } = {}) {
-    const pool = this.clipsManifest?.behaviorAnims?.[category];
-    if (!pool || pool.length === 0) return false;
-    const name = pool[Math.floor(Math.random() * pool.length)];
-    return this.playClip(name, { loop });
-  }
-
   async playClip(name, { loop = false } = {}) {
     const loaded = await this._fetchClip(name);
     if (!loaded) return false;
     this.activeClipName = name;
     this.activeFrames = loaded.frames;
-    this.duration_ms = Math.max(240, loaded.info.duration_ms || 1200);
+    this.duration_ms = Math.max(120, loaded.info.duration_ms || 1000);
     this.elapsed_ms = 0;
-    this.tickAccum_ms = TICK_MS; // evaluate frame 0 immediately
+    this.tickAccum_ms = TICK_MS;
     this.loop = loop;
     this.firedAudio.clear();
     return true;
@@ -187,13 +188,14 @@ export class AnimationStreamer {
     this.state.left_mmps = null;
     this.state.right_mmps = null;
     this.state.hasLedFrame = false;
+    this.face.clearSprite?.();
   }
 
   isPlaying() {
     return Boolean(this.activeFrames);
   }
 
-  update(dt_s, currentMood = 'MedStim') {
+  update(dt_s, { simpleMood = 'MedStim', stimulated = 0.5 } = {}) {
     if (!this.activeFrames) return;
     const dtMs = dt_s * 1000;
     this.elapsed_ms += dtMs;
@@ -210,12 +212,12 @@ export class AnimationStreamer {
       }
     }
 
-    // Native 30ms keyframe tick (~33.33 Hz)
     if (this.tickAccum_ms < TICK_MS) return;
     this.tickAccum_ms -= TICK_MS;
 
     const t = this.elapsed_ms;
     let faceKf = null;
+    let spriteKf = null;
     let headKf = null;
     let liftKf = null;
     let bodyKf = null;
@@ -233,11 +235,17 @@ export class AnimationStreamer {
           const vols = eg.volumes || [];
           if (names.length > 0) {
             const idx = Math.floor(Math.random() * names.length);
-            this.audio.playEvent(names[idx], { mood: currentMood, volume: vols[idx] ?? 1.0 });
+            this.audio.playEvent(names[idx], {
+              stimulated,
+              volume: vols[idx] ?? 1.0,
+              priority: 2,
+            });
           }
         }
       } else if (f.Name === 'ProceduralFaceKeyFrame' && t >= trig && t <= trig + Math.max(dur, 40)) {
         faceKf = f;
+      } else if (f.Name === 'FaceAnimationKeyFrame' && t >= trig && t <= trig + Math.max(dur, 40)) {
+        spriteKf = f;
       } else if (f.Name === 'HeadAngleKeyFrame' && t >= trig && t <= trig + Math.max(dur, 40)) {
         headKf = f;
       } else if (f.Name === 'LiftHeightKeyFrame' && t >= trig && t <= trig + Math.max(dur, 40)) {
@@ -251,6 +259,19 @@ export class AnimationStreamer {
 
     if (faceKf) this.face.applyProceduralKeyFrame(faceKf);
 
+    if (spriteKf && this.spritesManifest) {
+      const animName = spriteKf.animName;
+      const seq = this.spritesManifest.sequences?.[animName];
+      if (seq && seq.length > 0) {
+        const rel = Math.max(0, t - (Number(spriteKf.triggerTime_ms) || 0));
+        const frameIdx = Math.min(seq.length - 1, Math.floor(rel / TICK_MS));
+        this.face.showSpriteUrl(seq[frameIdx], 90);
+      } else {
+        const ind = this.spritesManifest.independent?.[animName];
+        if (ind) this.face.showSpriteUrl(ind, 90);
+      }
+    }
+
     if (headKf && headKf.angle_deg !== undefined) {
       const deg = Math.max(-22, Math.min(45, Number(headKf.angle_deg)));
       this.state.head_rad = (deg * Math.PI) / 180;
@@ -261,7 +282,7 @@ export class AnimationStreamer {
     }
 
     if (bodyKf) {
-      const v = Number(bodyKf.speed) || 0; // mm/s
+      const v = Number(bodyKf.speed) || 0;
       const r = Number(bodyKf.radius_mm) || 0;
       if (Math.abs(r) < 1) {
         this.state.left_mmps = v;

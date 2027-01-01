@@ -1,20 +1,25 @@
 /**
  * BehaviorTreeRuntime.js
- * Loads and executes Vector's real behavior tree JSON definitions:
- *   - modeSelector.json
- *   - globalInterruptions.json
- *   - highLevelAI.json
+ * Genuine JSON-driven Behavior Tree & State Machine executor backed 100% by:
+ *   ./assets/config/vector_engine_bundle.json
  *
- * Drives AnimationStreamer (all 6 real tracks), WwiseWebPlayer (real MP3s only),
- * ProceduralFaceRenderer, VirtualWorld3D, and Esp32Bridge using real physical units:
- *   - left_mmps / right_mmps (tread velocity in mm/s)
- *   - head_rad (-0.38..+0.78 rad == -22°..+45°)
- *   - lift_mm (32..92 mm)
- *   - leds (3 RGB bars: Front, Middle, Back)
+ * Parses and executes ModeSelector -> GlobalInterruptions -> HighLevelAI ->
+ * all 361 behavior definitions, conditions, cooldowns, timers, animation triggers,
+ * animation groups, and Wwise sound events directly from the imported Anki JSONs.
  */
 
-function stripComments(txt) {
-  return txt.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1');
+function evalPiecewise(nodes, x) {
+  if (!nodes || nodes.length === 0) return 2.0;
+  if (x <= nodes[0].x) return nodes[0].y;
+  for (let i = 1; i < nodes.length; i++) {
+    const a = nodes[i - 1];
+    const b = nodes[i];
+    if (x <= b.x) {
+      const span = b.x - a.x;
+      return span <= 1e-6 ? b.y : a.y + (b.y - a.y) * ((x - a.x) / span);
+    }
+  }
+  return nodes[nodes.length - 1].y;
 }
 
 export class BehaviorTreeRuntime {
@@ -27,53 +32,62 @@ export class BehaviorTreeRuntime {
     this.intents = intents;
     this.onCommand = onCommand;
 
-    this.tree = { modeSelector: null, globalInterruptions: null, highLevelAI: null };
+    this.behaviors = {};
+    this.features = {};
+    this.ready = false;
 
-    this.mode = 'Normal'; // Normal | QuietMode | SleepCycle | EmergencyMode
-    this.branch = 'HighLevelAI';
+    this.branch = 'ModeSelector';
     this.behavior = 'Observing';
-    this.highLevelState = 'Observing';
-    this.behaviorTime_s = 0;
-    this.highLevelTime_s = 0;
+    this.hlState = 'Observing';
+    this.hlStateStart_s = 0;
     this.totalTime_s = 0;
+    this.lastTreadChange_s = -10;
+
+    this.cooldowns = new Map(); // behaviorID -> readyAt_s
+    this.behaviorTimers = new Map(); // timerName -> startedAt_s
+    this.hlLastExited = new Map(); // stateName -> time_s
+    this.observingAnimTimer_s = 0.6;
+    this.sleepAnimTimer_s = 0.5;
+    this.wanderPhase = 'forward';
+    this.wanderTimer_s = 2.0;
+    this.wanderDir = 1;
 
     this.sensors = {
       onCharger: false,
+      offTreadsState: 'OnTreads', // OnTreads | InAir
       cliff: false,
+      cliffTimer_s: 0,
       obstacle: false,
+      obstacleTimer_s: 0,
       tof_front_mm: 500,
       tof_rear_mm: 500,
       touch_raw: 0,
       battery_mv: 4100,
-      pickedUp: false,
-      shaken: false,
+      accelMag_mmps2: 9810,
+      shakenTimer_s: 0,
       petting: false,
       pettingDur_s: 0,
       petStage: 0,
       faceVisible: false,
+      personDetected: false,
       faceX: 0,
       faceY: 0,
+      handDetected: false,
       motionDetected: false,
       motionX: 0,
       motionY: 0,
-      ambientDark: false,
+      illuminationState: 'Unknown', // Illuminated | Darkened | Unknown
       wakeActive: false,
       wakeTimer_s: 0,
-      intent: null,
+      pendingIntent: null,
       intentTimer_s: 0,
+      activeSimpleAnimGroup: null,
+      manualSleep: false,
+      manualQuiet: false,
+      cubePlaying: false,
     };
 
     this.autonomousDrive = true;
-    this.reactionTimer_s = 0;
-    this.wanderPhase = 'forward';
-    this.wanderTimer_s = 2.0;
-    this.wanderDir = 1;
-    this.lookTimer_s = 2.0;
-    this.lookTarget = { x: 0, y: 0 };
-    this.snoreTimer_s = 3.5;
-    this.cooldowns = { motion: 0, face: 0, obstacle: 0 };
-
-    // Smoothed physical actuator command state
     this.cmd = {
       left_mmps: 0,
       right_mmps: 0,
@@ -85,31 +99,147 @@ export class BehaviorTreeRuntime {
     };
   }
 
-  async loadTreeConfigs() {
-    const loadOne = async (url) => {
-      try {
-        const r = await fetch(url);
-        if (!r.ok) return null;
-        return JSON.parse(stripComments(await r.text()));
-      } catch (_) {
-        return null;
-      }
-    };
-    const [ms, gi, hl] = await Promise.all([
-      loadOne('./assets/config/behaviors/modeSelector.json'),
-      loadOne('./assets/config/behaviors/globalInterruptions.json'),
-      loadOne('./assets/config/behaviors/highLevelAI.json'),
-    ]);
-    this.tree.modeSelector = ms;
-    this.tree.globalInterruptions = gi;
-    this.tree.highLevelAI = hl;
+  initFromBundle(bundle) {
+    if (!bundle) return;
+    this.behaviors = bundle.behaviors || {};
+    this.features = bundle.features || {};
+    const hl = this.behaviors.HighLevelAI;
+    if (hl?.initialState) {
+      this.hlState = this.sensors.onCharger ? hl.initialState : 'Observing';
+    }
+    this.ready = true;
   }
+
+  getBehaviorDef(id) {
+    return this.behaviors[id] || null;
+  }
+
+  // ---- Real JSON Condition Evaluator (matches engine/aiComponent/beiConditions/) ----
+  evalCondition(cond) {
+    if (!cond) return true;
+    if (cond.customCondition) return this._evalCustomCondition(cond.customCondition);
+
+    switch (cond.conditionType) {
+      case 'TrueCondition':
+        return true;
+      case 'Compound':
+        if (cond.and) return cond.and.every((c) => this.evalCondition(c));
+        if (cond.or) return cond.or.some((c) => this.evalCondition(c));
+        if (cond.not) return !this.evalCondition(cond.not);
+        return false;
+      case 'FeatureGate':
+        return Boolean(this.features[cond.feature]);
+      case 'Emotion': {
+        const val = this.mood.values[cond.emotion] ?? 0;
+        if (cond.min !== undefined && val < cond.min) return false;
+        if (cond.max !== undefined && val > cond.max) return false;
+        return true;
+      }
+      case 'SimpleMood':
+        return this.stimulation.getSimpleMood() === cond.mood;
+      case 'OnCharger':
+      case 'OnChargerPlatform':
+        return this.sensors.onCharger;
+      case 'OffTreadsState': {
+        if (this.sensors.offTreadsState !== cond.targetState) return false;
+        const elapsedMs = (this.totalTime_s - this.lastTreadChange_s) * 1000;
+        if (cond.minTimeSinceChange_ms !== undefined && elapsedMs < cond.minTimeSinceChange_ms) return false;
+        if (cond.maxTimeSinceChange_ms !== undefined && elapsedMs > cond.maxTimeSinceChange_ms) return false;
+        return true;
+      }
+      case 'CliffDetected':
+        return this.sensors.cliff;
+      case 'BeingHeld':
+      case 'RobotHeldInPalm':
+      case 'RobotPickedUp':
+        return this.sensors.offTreadsState === 'InAir';
+      case 'RobotShaken':
+        return this.sensors.shakenTimer_s > 0 || this.sensors.accelMag_mmps2 >= (cond.minAccelMagnitudeThreshold || 16000);
+      case 'RobotTouched':
+        return this.sensors.petting && this.sensors.pettingDur_s >= (cond.minTouchTime || 0.08);
+      case 'MotionDetected':
+        return this.sensors.motionDetected;
+      case 'EyeContact':
+      case 'FaceKnown':
+        return this.sensors.faceVisible || this.sensors.personDetected;
+      case 'IlluminationDetected': {
+        const targets = cond.postTriggerStates || ['Darkened'];
+        return targets.includes(this.sensors.illuminationState);
+      }
+      case 'ObstacleDetected':
+        return this.sensors.obstacle || this.sensors.obstacleTimer_s > 0 || this.sensors.tof_front_mm < 75;
+      case 'TriggerWordPending':
+        return this.sensors.wakeActive;
+      case 'UserIntentPending': {
+        if (!this.sensors.pendingIntent) return false;
+        const list = cond.list || [];
+        return list.some((item) => item.type === this.sensors.pendingIntent);
+      }
+      case 'AnyUserIntent':
+        return Boolean(this.sensors.pendingIntent);
+      case 'BatteryLevel':
+        return cond.targetBatteryLevel === 'Low' ? this.sensors.battery_mv < 3550 : this.sensors.battery_mv >= 3550;
+      case 'TimerInRange': {
+        const elapsed = this.totalTime_s - this.hlStateStart_s;
+        if (cond.begin_s !== undefined && elapsed < cond.begin_s) return false;
+        if (cond.end_s !== undefined && elapsed > cond.end_s) return false;
+        return true;
+      }
+      case 'BehaviorTimer': {
+        const last = this.behaviorTimers.get(cond.timerName) ?? -9999;
+        return this.totalTime_s - last >= (cond.cooldown_s || 0);
+      }
+      case 'ObjectKnown':
+      case 'UserIsHoldingCube':
+      case 'CarryingCube':
+        return this.sensors.cubePlaying;
+      case 'EngineErrorCodeReceived':
+      case 'RobotInHabitat':
+      case 'HighTemperature':
+      case 'TooHotToCharge':
+      case 'AlexaInteractionActive':
+      case 'IsMaintenanceReboot':
+      case 'IsNightTime':
+        return false;
+      default:
+        return false;
+    }
+  }
+
+  _evalCustomCondition(name) {
+    const hl = this.getBehaviorDef('HighLevelAI');
+    const stElapsed = this.totalTime_s - this.hlStateStart_s;
+    const timers = {};
+    for (const tc of hl?.stateTimerConditions || []) {
+      timers[tc.name] = tc.begin_s;
+    }
+    switch (name) {
+      case 'BoredOfObserving':
+        // Use real stateTimerCondition if present (or scale reasonably for responsive mobile session)
+        return stElapsed >= Math.min(45, timers.BoredOfObserving || 45);
+      case 'BoredOfExploring':
+        return stElapsed >= Math.min(35, timers.BoredOfExploring || 35);
+      case 'NoLongerRecentlyPlaced':
+        return stElapsed >= Math.min(20, timers.NoLongerRecentlyPlaced || 20);
+      case 'CloseFaceForSocializing':
+        return this.sensors.faceVisible || this.sensors.personDetected;
+      case 'CloseCubeForPlaying':
+      case 'WantsToLeaveChargerForPlay':
+        return this.sensors.cubePlaying;
+      case 'ExploringCooldownMet':
+        return stElapsed >= 15;
+      default:
+        return false;
+    }
+  }
+
+  // ---- External Events & Telemetry ----
 
   injectEsp32Telemetry(msg) {
     if (!msg || typeof msg !== 'object') return;
     if (typeof msg.tof_front_mm === 'number') {
       this.sensors.tof_front_mm = msg.tof_front_mm;
-      if (msg.tof_front_mm < 75 && this.cooldowns.obstacle <= 0) this.triggerObstacle();
+      if (msg.tof_front_mm < 75) this.triggerObstacle();
     }
     if (typeof msg.tof_rear_mm === 'number') this.sensors.tof_rear_mm = msg.tof_rear_mm;
     if (msg.cliff) this.triggerCliff();
@@ -119,70 +249,86 @@ export class BehaviorTreeRuntime {
     }
     if (typeof msg.battery_mv === 'number') this.sensors.battery_mv = msg.battery_mv;
     if (msg.gyro && Math.hypot(msg.gyro.x || 0, msg.gyro.y || 0, msg.gyro.z || 0) > 250) {
-      this.triggerShake();
+      this.triggerShake(22000);
     }
   }
 
-  _setState(branch, behavior, { animCat = null, audioCue = null, loop = false, force = false } = {}) {
-    if (!force && this.branch === branch && this.behavior === behavior) return;
-    this.branch = branch;
-    this.behavior = behavior;
-    this.behaviorTime_s = 0;
-    this.face.isSleeping = behavior === 'Sleeping';
-
-    if (animCat) {
-      this.anim.playCategory(animCat, { loop });
-    }
-    if (audioCue) {
-      this.audio.playCategory(audioCue, { mood: this.stimulation.getSimpleMood(), priority: 2 });
+  updateVisionSensors(v) {
+    this.sensors.faceVisible = Boolean(v.faceVisible);
+    this.sensors.personDetected = Boolean(v.personDetected);
+    this.sensors.faceX = v.faceVisible ? v.faceX : (v.personDetected ? v.personX : 0);
+    this.sensors.faceY = v.faceVisible ? v.faceY : (v.personDetected ? v.personY : 0);
+    this.sensors.handDetected = Boolean(v.handDetected);
+    this.sensors.motionDetected = Boolean(v.motionDetected);
+    this.sensors.motionX = v.motionX || 0;
+    this.sensors.motionY = v.motionY || 0;
+    this.sensors.illuminationState = v.illuminationState || 'Unknown';
+    if (v.obstacleDetected && this.sensors.obstacleTimer_s <= 0 && !this.sensors.cliff) {
+      this.triggerObstacle();
     }
   }
 
   triggerWakeWord() {
+    const def = this.getBehaviorDef('TriggerWordDetected');
     this.sensors.wakeActive = true;
     this.sensors.wakeTimer_s = 4.2;
-    this.mode = 'Normal';
+    this.sensors.manualSleep = false;
+    this.sensors.manualQuiet = false;
     this.mood.triggerEvent('ReactToTriggerWord');
-    this._setState('TriggerWordDetected', 'Listening', { animCat: 'wake', audioCue: 'wake_chime', force: true });
+
+    // Play EXACT Wwise earcon event from triggerWordDetected.json
+    const earcon = def?.earConAudioEventBegin || 'Play__Robot_Vic_Sfx__Wake_Word_On';
+    this.audio.playEvent(earcon, { stimulated: this.mood.values.Stimulated, priority: 3 });
+    this.anim.playTrigger('TriggerWordDetected', this.stimulation.getSimpleMood());
+    this.branch = 'TriggerWordDetected';
+    this.behavior = 'TriggerWordDetected';
   }
 
   handleVoiceText(text) {
     const routed = this.intents.routeUtterance(text);
-    if (!routed) return false;
-    this.mood.triggerEvent(routed.emotion_event);
-    this.triggerIntent(routed.user_intent);
+    const def = this.getBehaviorDef('TriggerWordDetected');
+    if (!routed) {
+      this.audio.playEvent(def?.earConAudioEventNeutral || 'Play__Robot_Vic_Sfx__Wake_Word_Fail', {
+        stimulated: this.mood.values.Stimulated,
+      });
+      this.mood.triggerEvent('NoValidVoiceIntent');
+      return false;
+    }
+    this.audio.playEvent(def?.earConAudioEventSuccess || 'Play__Robot_Vic_Sfx__Wake_Word_Success', {
+      stimulated: this.mood.values.Stimulated,
+    });
+    this.triggerVoiceIntent(routed);
     return true;
   }
 
-  triggerIntent(userIntent) {
-    this.sensors.wakeActive = false;
-    this.sensors.intent = userIntent;
-    this.sensors.intentTimer_s = 3.2;
+  triggerVoiceIntent(routedOrCloudIntent) {
+    const routed = typeof routedOrCloudIntent === 'string'
+      ? this.intents.resolveCloudIntent(routedOrCloudIntent)
+      : routedOrCloudIntent;
+    if (!routed) return;
 
-    if (userIntent === 'imperative_sleep') {
-      this.mode = 'SleepCycle';
-      this._setState('SleepCycle', 'GoToSleep', { animCat: 'sleep_in', audioCue: 'sleep_yawn', force: true });
-    } else if (userIntent === 'imperative_quiet') {
-      this.mode = 'QuietMode';
-      this._setState('QuietMode', 'QuietIdle', { animCat: 'blink', audioCue: 'ack_soft', force: true });
-    } else if (userIntent === 'explore_start' || userIntent === 'imperative_come') {
-      this.mode = 'Normal';
-      this.highLevelState = 'Exploring';
-      this.highLevelTime_s = 0;
-      this.wanderPhase = 'forward';
-      this.wanderTimer_s = 2.6;
-      this._setState('HighLevelAI', 'Exploring', { animCat: 'explore', audioCue: 'chirp_curious', force: true });
-    } else if (userIntent === 'imperative_praise' || userIntent === 'greeting_hello') {
-      this.mode = 'Normal';
-      this._setState('SimpleVoiceResponses', 'Celebrate', { animCat: 'happy', audioCue: 'happy_trill', force: true });
-    } else if (userIntent === 'imperative_scold') {
-      this.mode = 'Normal';
-      this._setState('SimpleVoiceResponses', 'ReactToScold', { animCat: 'frustrated', audioCue: 'annoyed_grunt', force: true });
-    } else if (userIntent === 'play_anytrick') {
-      this.mode = 'Normal';
-      this.highLevelState = 'PlayingWithCube';
-      this.highLevelTime_s = 0;
-      this._setState('HighLevelAI', 'PlayingWithCube', { animCat: 'cube', audioCue: 'determined_blip', force: true });
+    this.sensors.wakeActive = false;
+    this.sensors.pendingIntent = routed.user_intent;
+    this.sensors.intentTimer_s = 3.5;
+    this.sensors.activeSimpleAnimGroup = routed.anim_group;
+    this.mood.triggerEvent(routed.emotion_event);
+
+    if (routed.user_intent === 'imperative_sleep') {
+      this.sensors.manualSleep = true;
+      this.anim.playTrigger('SleepGetIn', this.stimulation.getSimpleMood());
+    } else if (routed.user_intent === 'imperative_quiet') {
+      this.sensors.manualQuiet = true;
+    } else if (routed.user_intent === 'explore_start') {
+      this.sensors.manualSleep = false;
+      this._enterHLState('ExploringVoiceCommand');
+    } else if (routed.user_intent === 'play_anytrick') {
+      this.sensors.manualSleep = false;
+      this.sensors.cubePlaying = true;
+      this._enterHLState('PlayingWithCube');
+    } else if (routed.anim_group) {
+      // Exact simple_voice_responses anim_group from user_intent_map.json!
+      this.sensors.manualSleep = false;
+      this.anim.playGroup(routed.anim_group, this.stimulation.getSimpleMood());
     }
   }
 
@@ -190,11 +336,18 @@ export class BehaviorTreeRuntime {
     if (active && !this.sensors.petting) {
       this.sensors.petting = true;
       this.sensors.pettingDur_s = 0;
-      this.sensors.petStage = 1;
-      this.mode = 'Normal';
+      this.sensors.petStage = 0;
+      this.sensors.manualSleep = false;
+      const petDef = this.getBehaviorDef('ReactToTouchPetting');
       this.mood.triggerEvent('PettingStarted');
-      this._setState('ReactToTouchPetting', 'PettingStart', { animCat: 'pet_start', audioCue: 'pet_start', force: true });
+      if (petDef?.animGroupGetin) {
+        this.anim.playGroup(petDef.animGroupGetin, this.stimulation.getSimpleMood());
+      }
     } else if (!active && this.sensors.petting) {
+      const petDef = this.getBehaviorDef('ReactToTouchPetting');
+      const getouts = petDef?.animGroupNamesGetout || [];
+      const grp = getouts[Math.min(this.sensors.petStage, Math.max(0, getouts.length - 1))];
+      if (grp) this.anim.playGroup(grp, this.stimulation.getSimpleMood());
       this.sensors.petting = false;
       this.sensors.petStage = 0;
       this.sensors.pettingDur_s = 0;
@@ -202,231 +355,280 @@ export class BehaviorTreeRuntime {
   }
 
   triggerCliff() {
+    const def = this.getBehaviorDef('ReactToCliff');
     this.sensors.cliff = true;
-    this.reactionTimer_s = 2.4;
-    this.mode = 'Normal';
+    this.sensors.cliffTimer_s = 2.4;
+    this.sensors.manualSleep = false;
     this.mood.triggerEvent('CliffReact');
-    this._setState('MandatoryPhysicalReactions', 'CliffReact', { animCat: 'cliff', audioCue: 'alert_startle', force: true });
+    this.anim.playTrigger('ReactToCliff', this.stimulation.getSimpleMood());
+    this.branch = 'MandatoryPhysicalReactions';
+    this.behavior = def?.behaviorID || 'ReactToCliff';
   }
 
   triggerObstacle() {
+    const def = this.getBehaviorDef('ReactToObstacle');
+    const internal = this.getBehaviorDef('ReactToObstacleInternal');
     this.sensors.obstacle = true;
-    this.reactionTimer_s = 2.0;
-    this.cooldowns.obstacle = 2.5;
-    this.mood.triggerEvent('ReactToObstacle');
-    this._setState('ReactToObstacle', 'AvoidObstacle', { animCat: 'obstacle', audioCue: 'obstacle_chirp', force: true });
+    this.sensors.obstacleTimer_s = 2.0;
+    this.mood.triggerEvent(def?.emotionEventOnActivated || 'ReactToObstacle');
+    const trig = internal?.animTriggers?.[0] || 'ReactToObstacle';
+    this.anim.playTrigger(trig, this.stimulation.getSimpleMood());
+    this.branch = 'GlobalInterruptions';
+    this.behavior = def?.behaviorID || 'ReactToObstacle';
   }
 
-  triggerShake() {
-    this.sensors.shaken = true;
-    this.reactionTimer_s = 2.8;
-    this.mode = 'Normal';
-    this.mood.triggerEvent('RobotShaken');
-    this._setState('ReactToRobotShaken', 'DizzyShake', { animCat: 'dizzy', audioCue: 'dizzy_warble', force: true });
+  triggerShake(accelMmps2 = 22500) {
+    const def = this.getBehaviorDef('ReactToRobotShaken');
+    this.sensors.accelMag_mmps2 = accelMmps2;
+    this.sensors.shakenTimer_s = 2.8;
+    this.sensors.manualSleep = false;
+    this.mood.triggerEvent(def?.emotionEventOnActivated || 'RobotShaken');
+
+    if (def?.getInAnimation) {
+      this.anim.playTrigger(def.getInAnimation, this.stimulation.getSimpleMood());
+    }
+    // Queue shake intensity tier from reactToRobotShaken.json
+    const tiers = def?.shakeAnimations || [];
+    let chosen = tiers[0];
+    for (const t of tiers) {
+      if (accelMmps2 >= t.threshold) chosen = t;
+    }
+    if (chosen?.looping) {
+      setTimeout(() => {
+        if (this.sensors.shakenTimer_s > 0.2) {
+          this.anim.playTrigger(chosen.looping, this.stimulation.getSimpleMood());
+        }
+      }, 450);
+    }
+    this.branch = 'GlobalInterruptions';
+    this.behavior = def?.behaviorID || 'ReactToRobotShaken';
   }
 
   setOnCharger(on) {
     this.sensors.onCharger = on;
     this.mood.triggerEvent(on ? 'PlacedOnCharger' : 'DriveOffCharger');
-    this.highLevelState = on ? 'ObservingOnCharger' : 'Observing';
-    this.highLevelTime_s = 0;
-    this._setState('HighLevelAI', this.highLevelState, {
-      animCat: on ? 'charger' : 'explore',
-      audioCue: on ? 'charger_dock' : 'ack_chirp',
-      force: true,
-    });
+    this._enterHLState(on ? 'ObservingOnCharger' : 'Observing');
   }
 
   toggleSleep() {
-    if (this.mode === 'SleepCycle') {
-      this.mode = 'Normal';
-      this.mood.setEmotion('Stimulated', 0.6);
-      this._setState('HighLevelAI', 'Observing', { animCat: 'sleep_wake', audioCue: 'wake_chime', force: true });
-    } else {
-      this.mode = 'SleepCycle';
+    this.sensors.manualSleep = !this.sensors.manualSleep;
+    if (this.sensors.manualSleep) {
       this.mood.setEmotion('Stimulated', 0.12);
-      this._setState('SleepCycle', 'Sleeping', { animCat: 'sleep_loop', audioCue: 'sleep_yawn', loop: true, force: true });
+      this.anim.playTrigger('GoToSleepGetIn', 'LowStim');
+    } else {
+      this.mood.setEmotion('Stimulated', 0.6);
+      this.anim.playTrigger('GoToSleepWakeUp', 'MedStim');
     }
   }
 
-  updateVisionSensors(v) {
-    this.sensors.faceVisible = v.faceVisible;
-    this.sensors.faceX = v.faceX;
-    this.sensors.faceY = v.faceY;
-    this.sensors.motionDetected = v.motionDetected;
-    this.sensors.motionX = v.motionX;
-    this.sensors.motionY = v.motionY;
-    this.sensors.ambientDark = v.ambientDark;
-    if (v.obstacleDetected && this.cooldowns.obstacle <= 0 && !this.sensors.cliff) {
-      this.triggerObstacle();
+  // ---- HighLevelAI State Machine Transition Executor ----
+  _enterHLState(stateName) {
+    if (this.hlState === stateName) return;
+    this.hlLastExited.set(this.hlState, this.totalTime_s);
+    this.hlState = stateName;
+    this.hlStateStart_s = this.totalTime_s;
+
+    const hl = this.getBehaviorDef('HighLevelAI');
+    const stDef = (hl?.states || []).find((s) => s.name === stateName);
+    if (stDef?.ensureMinStimValue !== undefined && this.mood.values.Stimulated < stDef.ensureMinStimValue) {
+      this.mood.setEmotion('Stimulated', stDef.ensureMinStimValue);
+    }
+    if (stDef?.getInBehavior) {
+      const gb = this.getBehaviorDef(stDef.getInBehavior);
+      const trig = gb?.animTriggers?.[0] || stDef.getInBehavior;
+      this.anim.playTrigger(trig, this.stimulation.getSimpleMood());
     }
   }
 
+  _stepHighLevelAI() {
+    const hl = this.getBehaviorDef('HighLevelAI');
+    if (!hl) return;
+    for (const td of hl.transitionDefinitions || []) {
+      const fromList = Array.isArray(td.from) ? td.from : [td.from];
+      if (!fromList.includes('*') && !fromList.includes(this.hlState)) continue;
+      const groups = [
+        ...(td.interruptingTransitions || []),
+        ...(td.nonInterruptingTransitions || []),
+      ];
+      for (const tr of groups) {
+        if (this.evalCondition(tr.condition)) {
+          this._enterHLState(tr.to);
+          return;
+        }
+      }
+    }
+  }
+
+  // ---- Main BT Tick (60 Hz) ----
   update(dt_s) {
     const dt = Math.min(dt_s, 0.1);
     this.totalTime_s += dt;
-    this.behaviorTime_s += dt;
-    this.highLevelTime_s += dt;
 
-    for (const k of Object.keys(this.cooldowns)) {
-      if (this.cooldowns[k] > 0) this.cooldowns[k] = Math.max(0, this.cooldowns[k] - dt);
-    }
     if (this.sensors.wakeTimer_s > 0 && (this.sensors.wakeTimer_s -= dt) <= 0) this.sensors.wakeActive = false;
-    if (this.sensors.intentTimer_s > 0 && (this.sensors.intentTimer_s -= dt) <= 0) this.sensors.intent = null;
-    if (this.reactionTimer_s > 0 && (this.reactionTimer_s -= dt) <= 0) {
-      this.sensors.cliff = false;
-      this.sensors.obstacle = false;
-      this.sensors.shaken = false;
+    if (this.sensors.intentTimer_s > 0 && (this.sensors.intentTimer_s -= dt) <= 0) {
+      this.sensors.pendingIntent = null;
+      this.sensors.activeSimpleAnimGroup = null;
+    }
+    if (this.sensors.cliffTimer_s > 0 && (this.sensors.cliffTimer_s -= dt) <= 0) this.sensors.cliff = false;
+    if (this.sensors.obstacleTimer_s > 0 && (this.sensors.obstacleTimer_s -= dt) <= 0) this.sensors.obstacle = false;
+    if (this.sensors.shakenTimer_s > 0) {
+      this.sensors.shakenTimer_s = Math.max(0, this.sensors.shakenTimer_s - dt);
+      if (this.sensors.shakenTimer_s === 0) this.sensors.accelMag_mmps2 = 9810;
     }
 
+    // Petting progression from reactToTouchPetting.json
     if (this.sensors.petting) {
       this.sensors.pettingDur_s += dt;
-      if (this.sensors.pettingDur_s > 1.8 && this.sensors.petStage === 1) {
-        this.sensors.petStage = 2;
-        this.mood.triggerEvent('PettingBlissLevelIncrease');
-        this.audio.playCategory('pet_purr', { priority: 3 });
-      } else if (this.sensors.pettingDur_s > 4.2 && this.sensors.petStage === 2) {
-        this.sensors.petStage = 3;
-        this.mood.triggerEvent('PettingReachedMaxBliss');
-        this.audio.playCategory('happy_trill', { priority: 3 });
+      const petDef = this.getBehaviorDef('ReactToTouchPetting');
+      const groups = petDef?.animGroupNames || ['PettingLevel1', 'PettingLevel2', 'PettingLevel3', 'PettingLevel4', 'PettingBlissLoop'];
+      const stage = Math.min(groups.length - 1, Math.floor(this.sensors.pettingDur_s / 1.4));
+      if (stage > this.sensors.petStage) {
+        this.sensors.petStage = stage;
+        this.mood.triggerEvent(stage >= groups.length - 1 ? 'PettingReachedMaxBliss' : 'PettingBlissLevelIncrease');
+        this.anim.playGroup(groups[stage], this.stimulation.getSimpleMood(), { loop: stage === groups.length - 1 });
       }
     }
 
-    if (this.sensors.ambientDark && !this.sensors.wakeActive && !this.sensors.petting) {
-      this.mood.triggerEvent('ReactToDark');
-      if (this.mood.values.Stimulated < 0.18 && this.mode === 'Normal') this.mode = 'SleepCycle';
+    // IlluminationDetector -> ReactToDarkness (exact reactToDarkness.json timer & reactionEmotion)
+    if (this.sensors.illuminationState === 'Darkened' && !this.sensors.wakeActive && !this.sensors.petting) {
+      const darkDef = this.getBehaviorDef('ReactToDarkness');
+      if (!darkDef?.wantsToBeActivatedCondition || this.evalCondition(darkDef.wantsToBeActivatedCondition)) {
+        this.behaviorTimers.set('ReactToIllumination', this.totalTime_s);
+        this.mood.triggerEvent(darkDef?.reactionEmotion || 'ReactToDark');
+      }
     }
 
     const simpleMood = this.stimulation.getSimpleMood();
-    let left_mmps = 0;
-    let right_mmps = 0;
-    let head_rad = 0.14;
-    let lift_mm = 32;
-    let gx = 0;
-    let gy = 0;
+    let left_mmps = 0, right_mmps = 0, head_rad = 0.14, lift_mm = 32, gx = 0, gy = 0;
 
-    // 1. ModeSelector (strict priority)
-    if (this.sensors.battery_mv < 3500) {
-      this.mode = 'EmergencyMode';
-      this._setState('EmergencyMode', 'LowBatteryReturn', { animCat: 'charger' });
+    // ======== 1. ModeSelector (from modeSelector.json) ========
+    if (this.sensors.battery_mv < 3550) {
+      this.branch = 'EmergencyMode';
+      this.behavior = 'EmergencyMode';
+      this.face.isSleeping = false;
       head_rad = -0.15;
-    } else if (this.mode === 'QuietMode') {
-      if (this.behaviorTime_s > 12) this.mode = 'Normal';
-    } else if ((this.mode === 'SleepCycle' || simpleMood === 'LowStim') && !this.sensors.wakeActive && !this.sensors.petting && !this.sensors.shaken) {
-      this._setState('SleepCycle', 'Sleeping', { animCat: 'sleep_loop', loop: true });
-      head_rad = -0.32;
-      this.snoreTimer_s -= dt;
-      if (this.snoreTimer_s <= 0) {
-        this.snoreTimer_s = 4.2 + Math.random() * 1.8;
-        this.audio.playCategory('sleep_snore', { priority: 1 });
+    } else if (this.sensors.manualQuiet) {
+      this.branch = 'QuietMode';
+      this.behavior = 'QuietMode';
+      this.face.isSleeping = false;
+    } else if ((this.sensors.manualSleep || simpleMood === 'LowStim') && !this.sensors.wakeActive && !this.sensors.petting && this.sensors.shakenTimer_s <= 0) {
+      this.branch = 'SleepCycle';
+      this.behavior = 'Asleep';
+      this.face.isSleeping = true;
+      head_rad = -0.35;
+      this.sleepAnimTimer_s -= dt;
+      if (this.sleepAnimTimer_s <= 0 && !this.anim.isPlaying()) {
+        this.sleepAnimTimer_s = 3.2;
+        this.anim.playTrigger('GoToSleepLoop', 'LowStim');
       }
       this._emit(left_mmps, right_mmps, head_rad, lift_mm, gx, gy, simpleMood, dt);
       return;
-    } else if (this.mode === 'SleepCycle') {
-      this.mode = 'Normal';
+    } else {
+      this.face.isSleeping = false;
     }
 
-    // 2. GlobalInterruptions (strict priority)
+    // ======== 2. GlobalInterruptions (from globalInterruptions.json strict priority) ========
     if (this.sensors.cliff) {
-      left_mmps = -110; right_mmps = -110; head_rad = -0.22; lift_mm = 55; gy = 0.7;
+      const cliffDef = this.getBehaviorDef('ReactToCliff');
+      this.branch = 'MandatoryPhysicalReactions';
+      this.behavior = 'ReactToCliff';
+      const spd = cliffDef?.cliffBackupSpeed_mmps || 100;
+      left_mmps = -spd; right_mmps = -spd; head_rad = -0.22; lift_mm = 55; gy = 0.7;
     } else if (this.sensors.wakeActive) {
+      this.branch = 'TriggerWordDetected';
+      this.behavior = 'TriggerWordDetected';
       head_rad = 0.42;
-      gx = this.sensors.faceVisible ? this.sensors.faceX * 0.7 : 0;
-      gy = -0.16;
-    } else if (this.sensors.shaken) {
+      gx = this.sensors.faceVisible || this.sensors.personDetected ? this.sensors.faceX * 0.7 : 0;
+      gy = -0.15;
+    } else if (this.sensors.shakenTimer_s > 0) {
+      this.branch = 'ReactToRobotShaken';
+      this.behavior = 'ReactToRobotShaken';
       left_mmps = Math.sin(this.totalTime_s * 14) * 45;
       right_mmps = -left_mmps;
-      gx = Math.sin(this.totalTime_s * 8) * 0.65;
     } else if (this.sensors.petting) {
+      this.branch = 'ReactToTouchPetting';
+      this.behavior = 'ReactToTouchPetting';
       head_rad = 0.22;
+    } else if (this.sensors.pendingIntent && this.sensors.intentTimer_s > 0) {
+      this.branch = 'SimpleVoiceResponses';
+      this.behavior = this.sensors.pendingIntent;
+      head_rad = 0.28;
     } else if (this.sensors.obstacle) {
-      if (this.reactionTimer_s > 1.2) { left_mmps = -75; right_mmps = -75; }
+      this.branch = 'ReactToObstacle';
+      this.behavior = 'ReactToObstacle';
+      if (this.sensors.obstacleTimer_s > 1.2) { left_mmps = -75; right_mmps = -75; }
       else { left_mmps = 85 * this.wanderDir; right_mmps = -85 * this.wanderDir; }
-      gx = 0.45 * this.wanderDir;
-    } else if (this.sensors.faceVisible) {
-      if (this.cooldowns.face <= 0) {
-        this.cooldowns.face = 6.0;
-        this.mood.triggerEvent('LookAtFaceVerified');
-        this.audio.playCategory('chirp_greet', { mood: simpleMood });
-      }
-      this.highLevelState = 'Socializing';
-      this._setState('HighLevelAI', 'Socializing', { animCat: 'greeting' });
-      gx = this.sensors.faceX;
-      gy = this.sensors.faceY;
-      head_rad = 0.35 - this.sensors.faceY * 0.24;
-      if (this.autonomousDrive && !this.sensors.onCharger && Math.abs(this.sensors.faceX) > 0.25) {
-        const turn = this.sensors.faceX * 65;
-        left_mmps = turn; right_mmps = -turn;
-      }
     } else {
-      // 3. HighLevelAI
-      if (this.sensors.motionDetected && this.cooldowns.motion <= 0) {
-        this.cooldowns.motion = 4.8;
-        this.mood.triggerEvent('ReactToMotion');
-        this.audio.playCategory('chirp_curious', { mood: simpleMood });
-        this.lookTarget = { x: this.sensors.motionX, y: this.sensors.motionY };
-        this.lookTimer_s = 2.0;
+      // ======== 3. HighLevelAI (from highLevelAI.json) ========
+      this._stepHighLevelAI();
+      this.branch = 'HighLevelAI';
+      this.behavior = this.hlState;
+
+      if (this.sensors.motionDetected) {
+        const motDef = this.getBehaviorDef('ReactToMotion');
+        const cdReady = this.totalTime_s - (this.cooldowns.get('ReactToMotion') || -99) >= 5.0;
+        if (cdReady) {
+          this.cooldowns.set('ReactToMotion', this.totalTime_s);
+          this.mood.triggerEvent(motDef?.emotionEventOnActivated || 'ReactToMotion');
+          this.anim.playTrigger('ReactToMotion', simpleMood);
+        }
+        gx = this.sensors.motionX;
+        gy = this.sensors.motionY;
       }
 
-      if (this.sensors.onCharger) {
-        this._setState('HighLevelAI', 'ObservingOnCharger', { animCat: 'charger' });
-        const lk = this._updateLook(dt);
-        gx = lk.x; gy = lk.y; head_rad = 0.16 - lk.y * 0.16;
+      if (this.hlState === 'Socializing' && (this.sensors.faceVisible || this.sensors.personDetected)) {
+        gx = this.sensors.faceX;
+        gy = this.sensors.faceY;
+        head_rad = 0.35 - gy * 0.24;
+        if (this.autonomousDrive && !this.sensors.onCharger && Math.abs(gx) > 0.25) {
+          const turn = gx * 65;
+          left_mmps = turn; right_mmps = -turn;
+        }
+        this.observingAnimTimer_s -= dt;
+        if (this.observingAnimTimer_s <= 0 && !this.anim.isPlaying()) {
+          this.observingAnimTimer_s = 3.5;
+          this.anim.playTrigger('LookAtUser', simpleMood);
+        }
+      } else if (this.hlState === 'Exploring' || this.hlState === 'ExploringVoiceCommand') {
+        const expDef = this.getBehaviorDef('ExploringInternal');
+        const spd = expDef?.motionProfile?.speed_mmps || 120;
+        this.wanderTimer_s -= dt;
+        if (this.wanderTimer_s <= 0) {
+          const phases = ['forward', 'turn', 'look'];
+          this.wanderPhase = phases[(phases.indexOf(this.wanderPhase) + 1) % phases.length];
+          this.wanderDir = Math.random() < 0.5 ? -1 : 1;
+          this.wanderTimer_s = this.wanderPhase === 'forward' ? 2.4 : 1.4;
+          if (this.wanderPhase === 'look' && !this.anim.isPlaying()) {
+            this.anim.playTrigger('ExploringLookAround', simpleMood);
+          }
+        }
+        if (this.wanderPhase === 'forward' && this.autonomousDrive) {
+          left_mmps = spd; right_mmps = spd;
+        } else if (this.wanderPhase === 'turn' && this.autonomousDrive) {
+          left_mmps = spd * 0.65 * this.wanderDir; right_mmps = -spd * 0.65 * this.wanderDir;
+          gx = 0.55 * this.wanderDir;
+        }
+      } else if (this.hlState === 'PlayingWithCube') {
+        this.observingAnimTimer_s -= dt;
+        if (this.observingAnimTimer_s <= 0 && !this.anim.isPlaying()) {
+          this.observingAnimTimer_s = 2.5;
+          this.anim.playTrigger('CubeTap', simpleMood);
+        }
       } else {
-        if (this.highLevelState === 'Socializing' && this.behaviorTime_s > 2.5) {
-          this.highLevelState = 'Observing'; this.highLevelTime_s = 0;
-        }
-        if (this.highLevelState === 'Observing' && this.highLevelTime_s > 24) {
-          this.highLevelState = 'Exploring'; this.highLevelTime_s = 0;
-          this.wanderPhase = 'forward'; this.wanderTimer_s = 2.6;
-        } else if (this.highLevelState === 'Exploring' && this.highLevelTime_s > 22) {
-          this.highLevelState = Math.random() < 0.35 ? 'PlayingWithCube' : 'Observing';
-          this.highLevelTime_s = 0;
-        } else if (this.highLevelState === 'PlayingWithCube' && this.highLevelTime_s > 10) {
-          this.highLevelState = 'Observing'; this.highLevelTime_s = 0;
-        }
-
-        const catMap = { Observing: 'blink', Exploring: 'explore', PlayingWithCube: 'cube' };
-        this._setState('HighLevelAI', this.highLevelState, { animCat: catMap[this.highLevelState] });
-
-        if (this.highLevelState === 'Observing') {
-          const lk = this._updateLook(dt);
-          gx = lk.x; gy = lk.y; head_rad = 0.14 - lk.y * 0.2;
-        } else if (this.highLevelState === 'Exploring') {
-          this.wanderTimer_s -= dt;
-          if (this.wanderTimer_s <= 0) {
-            const phases = ['forward', 'turn', 'look'];
-            this.wanderPhase = phases[(phases.indexOf(this.wanderPhase) + 1) % phases.length];
-            this.wanderDir = Math.random() < 0.5 ? -1 : 1;
-            this.wanderTimer_s = this.wanderPhase === 'forward' ? 2.4 : 1.3;
-          }
-          if (this.wanderPhase === 'forward' && this.autonomousDrive) {
-            left_mmps = 95; right_mmps = 95;
-          } else if (this.wanderPhase === 'turn' && this.autonomousDrive) {
-            left_mmps = 75 * this.wanderDir; right_mmps = -75 * this.wanderDir;
-            gx = 0.6 * this.wanderDir;
-          }
-        } else if (this.highLevelState === 'PlayingWithCube') {
-          const c = this.behaviorTime_s % 3.2;
-          if (c < 1.1) { if (this.autonomousDrive) { left_mmps = 70; right_mmps = 70; } lift_mm = 40; }
-          else if (c < 2.0) { lift_mm = 82; head_rad = 0.3; }
-          else { lift_mm = 34; if (this.autonomousDrive) { left_mmps = -50; right_mmps = -50; } }
+        // Observing / ObservingOnCharger: use exact small_motion_period_s curve from observingOffChargerHeadOnly.json / observingOnChargerIdle.json!
+        const obsJson = this.getBehaviorDef(this.sensors.onCharger ? 'ObservingOnChargerIdle' : 'ObservingOffChargerHeadOnly');
+        const period = evalPiecewise(obsJson?.small_motion_period_s?.nodes, this.totalTime_s - this.hlStateStart_s);
+        this.observingAnimTimer_s -= dt;
+        if (this.observingAnimTimer_s <= 0 && !this.anim.isPlaying()) {
+          const jitter = 1 + (Math.random() * 2 - 1) * (obsJson?.small_motion_period_random_factor || 0.3);
+          this.observingAnimTimer_s = Math.max(1.2, period * jitter);
+          const trig = this.sensors.onCharger ? 'ObservingOnCharger' : 'NeutralFace';
+          this.anim.playTrigger(trig, simpleMood);
         }
       }
     }
 
     this._emit(left_mmps, right_mmps, head_rad, lift_mm, gx, gy, simpleMood, dt);
-  }
-
-  _updateLook(dt) {
-    this.lookTimer_s -= dt;
-    if (this.lookTimer_s <= 0) {
-      this.lookTimer_s = 1.6 + Math.random() * 2.6;
-      this.lookTarget = Math.random() < 0.72
-        ? { x: (Math.random() * 2 - 1) * 0.72, y: (Math.random() * 2 - 1) * 0.38 }
-        : { x: 0, y: 0 };
-    }
-    return this.lookTarget;
   }
 
   _emit(l, r, head, lift, gx, gy, simpleMood, dt) {

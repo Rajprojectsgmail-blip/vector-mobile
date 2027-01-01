@@ -81,8 +81,10 @@
             <button id="btn-toggle-camera" class="btn" type="button">Camera: OFF</button>
             <button id="btn-flip-camera" class="btn" type="button">Flip</button>
             <button id="btn-toggle-voice" class="btn" type="button">Mic: OFF</button>
+            <button id="btn-test-tflite" class="btn" type="button">Test Vision</button>
           </div>
           <div class="status-line" id="sensor-status">Camera off · Voice off</div>
+          <div class="status-line" id="vision-readout">TFLite vision idle (Person + Hand + MobileNet + Illumination)</div>
           <canvas id="camera-preview" class="camera-preview hidden" width="160" height="120"></canvas>
           <label class="control-col">
             <span>Optional Vosk WS (Termux offline wake-word)</span>
@@ -133,6 +135,9 @@
     </aside>
   </main>
 
+  <script src="./vendor/tfjs/tf.min.js"></script>
+  <script src="./vendor/tfjs/tf-tflite.min.js"></script>
+  <script>if (window.tflite && window.tflite.setWasmPath) window.tflite.setWasmPath('./vendor/tfjs/');</script>
   <script type="module" src="./src/main.js"></script>
 </body>
 </html>

@@ -1,11 +1,10 @@
 /**
  * MobileSensors.js
- * Unified mobile sensor suite feeding live data directly into BehaviorTreeRuntime:
- *   - Camera (getUserMedia): face detection (native FaceDetector API), motion centroid,
- *     ambient brightness (dark room -> ReactToDark), center occlusion obstacle proxy.
- *   - IMU / Gyroscope (DeviceMotionEvent + DeviceOrientationEvent, iOS 13+ permission safe).
- *   - Voice: optional offline Vosk WebSocket bridge (ws://localhost:2700) or Web Speech fallback.
+ * Integrates live camera via VectorVisionEngine (TFLite PersonDetector, HandDetector,
+ * MobileNet, and C++ IlluminationDetector), iOS 13+ Gyroscope/IMU, and Vosk/Web Speech.
  */
+
+import { VectorVisionEngine } from '../vision/VectorVisionEngine.js';
 
 export class MobileSensors {
   constructor() {
@@ -14,31 +13,11 @@ export class MobileSensors {
     this.video.muted = true;
     this.video.autoplay = true;
 
-    this.workW = 80;
-    this.workH = 60;
-    this.workCanvas = document.createElement('canvas');
-    this.workCanvas.width = this.workW;
-    this.workCanvas.height = this.workH;
-    this.workCtx = this.workCanvas.getContext('2d', { willReadFrequently: true });
-
-    this.prevLuma = null;
+    this.visionEngine = new VectorVisionEngine();
     this.stream = null;
     this.camActive = false;
     this.facingMode = 'user';
     this.lastCamTick = 0;
-
-    this.faceDetector =
-      typeof window !== 'undefined' && 'FaceDetector' in window
-        ? new window.FaceDetector({ fastMode: true, maxDetectedFaces: 1 })
-        : null;
-    this._faceBusy = false;
-    this._lastFace = { visible: false, x: 0, y: 0, t: 0 };
-
-    this.vision = {
-      faceVisible: false, faceX: 0, faceY: 0,
-      motionDetected: false, motionX: 0, motionY: 0,
-      ambientDark: false, obstacleDetected: false, brightness: 0.5,
-    };
 
     this.gyroActive = false;
     this.lastShakeTime = 0;
@@ -55,6 +34,14 @@ export class MobileSensors {
     this.onUtterance = null;
   }
 
+  get vision() {
+    return this.visionEngine.state;
+  }
+
+  async initFromBundle(bundle) {
+    await this.visionEngine.initFromBundle(bundle);
+  }
+
   async startCamera(facingMode) {
     if (facingMode) this.facingMode = facingMode;
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -69,8 +56,10 @@ export class MobileSensors {
       this.video.srcObject = this.stream;
       await this.video.play();
       this.camActive = true;
-      this.prevLuma = null;
       this.onCamStatus?.(`Camera live (${this.facingMode})`);
+      // Load real Vector .tflite models asynchronously without blocking face UI
+      this.visionEngine.onStatus = (s) => this.onCamStatus?.(`Camera (${this.facingMode}) · ${s}`);
+      this.visionEngine.loadTfliteModels();
       return true;
     } catch (_) {
       this.onCamStatus?.('Camera permission denied');
@@ -85,10 +74,6 @@ export class MobileSensors {
       this.stream = null;
     }
     this.video.srcObject = null;
-    this.prevLuma = null;
-    this.vision.faceVisible = false;
-    this.vision.motionDetected = false;
-    this.vision.obstacleDetected = false;
     this.onCamStatus?.('Camera off');
   }
 
@@ -103,76 +88,11 @@ export class MobileSensors {
   }
 
   sampleCamera(nowMs, previewCanvas = null) {
-    if (!this.camActive || this.video.readyState < 2) return this.vision;
-    if (nowMs - this.lastCamTick < 85) return this.vision;
+    if (!this.camActive || this.video.readyState < 2) return this.visionEngine.state;
+    if (nowMs - this.lastCamTick < 110) return this.visionEngine.state;
     this.lastCamTick = nowMs;
 
-    const w = this.workW;
-    const h = this.workH;
-    this.workCtx.drawImage(this.video, 0, 0, w, h);
-    const img = this.workCtx.getImageData(0, 0, w, h).data;
-
-    let sumL = 0, diffSum = 0, dx = 0, dy = 0, darkC = 0, totC = 0;
-    const buf = new Uint8Array(w * h);
-
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const i = y * w + x;
-        const p = i * 4;
-        const l = (img[p] * 77 + img[p + 1] * 150 + img[p + 2] * 29) >> 8;
-        buf[i] = l;
-        sumL += l;
-        if (this.prevLuma) {
-          const d = Math.abs(l - this.prevLuma[i]);
-          if (d > 24) {
-            diffSum += d;
-            const mx = this.facingMode === 'user' ? w - 1 - x : x;
-            dx += mx * d;
-            dy += y * d;
-          }
-        }
-        if (x > w * 0.3 && x < w * 0.7 && y > h * 0.3 && y < h * 0.7) {
-          totC++;
-          if (l < 18) darkC++;
-        }
-      }
-    }
-
-    const bright = sumL / (w * h * 255);
-    this.vision.brightness = bright;
-    this.vision.ambientDark = bright < 0.09;
-    this.vision.motionDetected = diffSum > w * h * 2.2;
-    if (this.vision.motionDetected) {
-      this.vision.motionX = ((dx / diffSum) / w) * 2 - 1;
-      this.vision.motionY = ((dy / diffSum) / h) * 2 - 1;
-    }
-    this.vision.obstacleDetected = !this.vision.ambientDark && darkC / Math.max(1, totC) > 0.78;
-    this.prevLuma = buf;
-
-    if (this.faceDetector && !this._faceBusy) {
-      this._faceBusy = true;
-      this.faceDetector
-        .detect(this.workCanvas)
-        .then((faces) => {
-          if (faces?.length > 0) {
-            const b = faces[0].boundingBox;
-            const cx = this.facingMode === 'user' ? w - (b.x + b.width / 2) : b.x + b.width / 2;
-            const cy = b.y + b.height / 2;
-            this._lastFace = {
-              visible: true,
-              x: Math.max(-1, Math.min(1, (cx / w) * 2 - 1)),
-              y: Math.max(-1, Math.min(1, (cy / h) * 2 - 1)),
-              t: performance.now(),
-            };
-          }
-        })
-        .catch(() => {})
-        .finally(() => { this._faceBusy = false; });
-    }
-    this.vision.faceVisible = performance.now() - this._lastFace.t < 900 && this._lastFace.visible;
-    this.vision.faceX = this._lastFace.x;
-    this.vision.faceY = this._lastFace.y;
-
+    const st = this.visionEngine.processFrame(this.video, this.facingMode);
     if (previewCanvas) {
       const pctx = previewCanvas.getContext('2d');
       pctx.save();
@@ -183,7 +103,7 @@ export class MobileSensors {
       pctx.drawImage(this.video, 0, 0, previewCanvas.width, previewCanvas.height);
       pctx.restore();
     }
-    return this.vision;
+    return st;
   }
 
   async requestGyro() {
@@ -200,11 +120,12 @@ export class MobileSensors {
         window.addEventListener('devicemotion', (e) => {
           const a = e.accelerationIncludingGravity || e.acceleration;
           if (!a) return;
-          const mag = Math.hypot(a.x || 0, a.y || 0, a.z || 0);
+          // Vector accel threshold in reactToRobotShaken.json is in mm/s^2 (16000..22000)
+          const magMmps2 = Math.hypot(a.x || 0, a.y || 0, a.z || 0) * 1000;
           const now = performance.now();
-          if (mag > 22 && now - this.lastShakeTime > 3200) {
+          if (magMmps2 > 18000 && now - this.lastShakeTime > 3200) {
             this.lastShakeTime = now;
-            this.onShake?.();
+            this.onShake?.(magMmps2);
           }
         });
         window.addEventListener('deviceorientation', (e) => {

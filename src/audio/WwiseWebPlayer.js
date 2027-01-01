@@ -1,57 +1,47 @@
 /**
  * WwiseWebPlayer.js
- * 100% REAL sample playback engine using extracted Anki Vector audio clips (.mp3)
- * converted from kercre123/victor-audio-assets (Victor_SFX.bnk + victor_linux/*.wem).
+ * 100% REAL Wwise HIRC binary graph audio player driven strictly by:
+ *   ./assets/audio/wwise_engine_db.json
+ * (extracted directly from Victor_SFX.bnk, Victor_Alexa.bnk, Victor_VO.bnk, Init.bnk).
  *
- * ZERO oscillators (createOscillator count = 0). Uses Web Audio API ONLY for
- * AudioBuffer sample decoding & playback (with HTMLAudioElement fallback for iOS).
- * Supports Wwise-style event playback, mood switch routing, priority/interrupt rules,
- * and first-tap unlock.
+ * ZERO oscillators and ZERO invented sound category dictionaries!
+ * Resolves exact Wwise Event Name (case-insensitive) -> Action (Play/Stop)
+ * -> SwitchCntr (Robot_Vic_Stim_Switch: Stim_01..Stim_04, Robot_Vic_Head_Direction, etc.)
+ * -> RanSeqCntr (shuffle without immediate repeat) -> Sound (.mp3).
  */
 
-const CATEGORY_MAP = {
-  wake_chime: 'wake',
-  chirp_curious: 'curious',
-  chirp_greet: 'greeting',
-  happy_trill: 'happy',
-  pet_start: 'pet_start',
-  pet_purr: 'pet_purr',
-  ack_chirp: 'ack',
-  ack_soft: 'idle',
-  annoyed_grunt: 'angry',
-  alert_startle: 'startle',
-  obstacle_chirp: 'obstacle',
-  dizzy_warble: 'dizzy',
-  determined_blip: 'determined',
-  idle_blip: 'idle',
-  charger_dock: 'charger',
-  sleep_yawn: 'sleep_in',
-  sleep_snore: 'sleep_snore',
-};
+export function stimToWwiseSwitch(stimulated01) {
+  if (stimulated01 < 0.25) return 'Stim_01';
+  if (stimulated01 < 0.50) return 'Stim_02';
+  if (stimulated01 < 0.75) return 'Stim_03';
+  return 'Stim_04';
+}
 
 export class WwiseWebPlayer {
   constructor() {
     this.ctx = null;
     this.enabled = true;
-    this.volume = 0.75;
-    this.manifest = null;
+    this.volume = 0.78;
+    this.db = null;
     this.ready = false;
 
     this.bufferCache = new Map();
-    this.activeSource = null;
-    this.activePriority = 0;
+    this.activeSources = new Map(); // eventKey -> { src, priority }
+    this.lastPlayedPerContainer = new Map();
+    this.stopSet = new Set();
 
     this.lastEvent = 'none';
     this.lastFile = '';
 
-    this._loadManifest();
+    this._loadDb();
   }
 
-  async _loadManifest() {
+  async _loadDb() {
     try {
-      const res = await fetch('./assets/audio/audio_manifest.json');
+      const res = await fetch('./assets/audio/wwise_engine_db.json');
       if (!res.ok) return;
-      this.manifest = await res.json();
+      this.db = await res.json();
+      this.stopSet = new Set(this.db.stopEventsLower || []);
       this.ready = true;
     } catch (_) {}
   }
@@ -66,17 +56,21 @@ export class WwiseWebPlayer {
     }
   }
 
-  _pick(arr) {
-    if (!arr || arr.length === 0) return null;
-    return arr[Math.floor(Math.random() * arr.length)];
+  _pickWithoutRepeat(key, list) {
+    if (!list || list.length === 0) return null;
+    if (list.length === 1) return list[0];
+    const prev = this.lastPlayedPerContainer.get(key);
+    let chosen = list[Math.floor(Math.random() * list.length)];
+    if (chosen === prev) {
+      chosen = list[(list.indexOf(chosen) + 1) % list.length];
+    }
+    this.lastPlayedPerContainer.set(key, chosen);
+    return chosen;
   }
 
-  async _playSample(url, { volume = 1.0, priority = 1 } = {}) {
+  async _playUrl(eventKey, url, { volume = 1.0, priority = 1 } = {}) {
     if (!this.enabled || !url) return false;
-    if (this.activeSource && priority < this.activePriority) return false;
-
     this.lastFile = url.split('/').pop();
-    this.activePriority = priority;
 
     if (this.ctx && this.ctx.state === 'running') {
       try {
@@ -86,13 +80,10 @@ export class WwiseWebPlayer {
           if (!res.ok) return false;
           const arr = await res.arrayBuffer();
           buf = await this.ctx.decodeAudioData(arr);
-          if (this.bufferCache.size > 160) {
+          if (this.bufferCache.size > 180) {
             this.bufferCache.delete(this.bufferCache.keys().next().value);
           }
           this.bufferCache.set(url, buf);
-        }
-        if (this.activeSource && priority >= this.activePriority) {
-          try { this.activeSource.stop(); } catch (_) {}
         }
         const src = this.ctx.createBufferSource();
         const gain = this.ctx.createGain();
@@ -100,12 +91,10 @@ export class WwiseWebPlayer {
         gain.gain.value = Math.max(0, Math.min(1, this.volume * volume));
         src.connect(gain);
         gain.connect(this.ctx.destination);
-        this.activeSource = src;
+        this.activeSources.set(eventKey, { src, priority });
         src.onended = () => {
-          if (this.activeSource === src) {
-            this.activeSource = null;
-            this.activePriority = 0;
-          }
+          const cur = this.activeSources.get(eventKey);
+          if (cur && cur.src === src) this.activeSources.delete(eventKey);
         };
         src.start(0);
         return true;
@@ -115,7 +104,6 @@ export class WwiseWebPlayer {
     try {
       const el = new Audio(url);
       el.volume = Math.max(0, Math.min(1, this.volume * volume));
-      el.onended = () => { this.activePriority = 0; };
       await el.play();
       return true;
     } catch (_) {
@@ -123,40 +111,57 @@ export class WwiseWebPlayer {
     }
   }
 
-  /**
-   * Play a Wwise event name directly from RobotAudioKeyFrame with mood switch routing.
-   */
-  async playEvent(eventName, { mood = 'MedStim', volume = 1.0, priority = 2 } = {}) {
-    if (!this.ready || !this.manifest || !eventName) return false;
-    this.lastEvent = eventName.replace(/^Play__/, '');
-
-    const direct = this.manifest.events?.[eventName];
-    if (direct && direct.length > 0) {
-      return this._playSample(this._pick(direct), { volume, priority });
+  stopAll() {
+    for (const { src } of this.activeSources.values()) {
+      try { src.stop(); } catch (_) {}
     }
-
-    // Mood-switch fallback strictly to real extracted MP3 category pools
-    const cats = this.manifest.categories || {};
-    const lower = eventName.toLowerCase();
-    let pool = null;
-    if (lower.includes('happy') || lower.includes('excited')) pool = cats.happy;
-    else if (lower.includes('angry') || lower.includes('frustrat') || lower.includes('sad')) pool = cats.angry;
-    else if (lower.includes('curious')) pool = cats.curious;
-    else if (lower.includes('cliff') || lower.includes('surpris') || lower.includes('gasp')) pool = cats.startle;
-    else if (lower.includes('purr') || lower.includes('pet')) pool = cats.pet_purr;
-    else if (lower.includes('snore') || lower.includes('sleep')) pool = cats.sleep_snore;
-    else if (mood === 'LowStim') pool = cats.idle;
-    else if (mood === 'Frustrated') pool = cats.angry;
-    else if (mood === 'HighStim') pool = cats.happy;
-    else pool = cats.curious;
-
-    return this._playSample(this._pick(pool), { volume, priority });
+    this.activeSources.clear();
   }
 
-  playCategory(cueName, opts = {}) {
-    if (!this.ready || !this.manifest) return false;
-    this.lastEvent = cueName;
-    const cat = CATEGORY_MAP[cueName] || cueName;
-    return this._playSample(this._pick(this.manifest.categories?.[cat]), opts);
+  /**
+   * Play an exact Wwise Event Name (e.g. "Play__Robot_Vic_Sfx__Wake_Word_On"
+   * or "Play__Robot_Vic_Sfx__Scrn_Curious") using parsed HIRC switch containers.
+   */
+  async playEvent(eventName, { stimulated = 0.5, switches = {}, volume = 1.0, priority = 2 } = {}) {
+    if (!this.ready || !this.db || !eventName) return false;
+    const lower = eventName.toLowerCase();
+
+    // Handle Stop__* Wwise events cleanly
+    if (this.stopSet.has(lower) || lower.startsWith('stop__')) {
+      this.lastEvent = eventName;
+      const stem = lower.replace(/^stop__/, '').replace(/_stop$/, '');
+      for (const [k, obj] of this.activeSources.entries()) {
+        if (k.includes(stem)) {
+          try { obj.src.stop(); } catch (_) {}
+          this.activeSources.delete(k);
+        }
+      }
+      return true;
+    }
+
+    const canonical = this.db.eventsLower?.[lower];
+    if (!canonical) return false;
+    const node = this.db.events?.[canonical];
+    if (!node) return false;
+
+    this.lastEvent = canonical;
+
+    let pool = node.urls || [];
+    if (node.type === 'switch' && node.branches) {
+      const group = node.group || '';
+      let swVal = switches[group] || null;
+      if (!swVal && group === 'Robot_Vic_Stim_Switch') {
+        swVal = stimToWwiseSwitch(stimulated);
+      }
+      if (swVal && node.branches[swVal]?.length) {
+        pool = node.branches[swVal];
+      } else if (node.default && node.branches[node.default]?.length) {
+        pool = node.branches[node.default];
+      }
+    }
+
+    const url = this._pickWithoutRepeat(lower, pool);
+    if (!url) return false;
+    return this._playUrl(lower, url, { volume, priority });
   }
 }

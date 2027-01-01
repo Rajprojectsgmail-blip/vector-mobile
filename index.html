@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#000000" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Vector" />
+  <meta name="description" content="Lightweight mobile port of Anki Vector's behavior tree, mood engine, procedural face, audio cues, camera vision, 3D virtual world, and ESP32 WebSocket bridge." />
+  <title>Vector Mobile</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23000'/%3E%3Crect x='11' y='19' width='17' height='26' rx='6' fill='%2300d9a3'/%3E%3Crect x='36' y='19' width='17' height='26' rx='6' fill='%2300d9a3'/%3E%3C/svg%3E" />
+  <link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 180 180'%3E%3Crect width='180' height='180' fill='%23000'/%3E%3Crect x='28' y='52' width='50' height='76' rx='18' fill='%2300d9a3'/%3E%3Crect x='102' y='52' width='50' height='76' rx='18' fill='%2300d9a3'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <main id="app" class="app-root">
+    <!-- Fullscreen OLED-Black Procedural Face Display -->
+    <canvas id="face-canvas" aria-label="Vector procedural face display"></canvas>
+
+    <!-- Optional 3D Virtual World Overlay (toggled from side Settings) -->
+    <section id="world3d-overlay" class="world3d-overlay hidden" aria-label="3D virtual Vector world">
+      <div id="world3d-container" class="world3d-container"></div>
+      <div class="world3d-hud">
+        <span id="world3d-state-badge">Observing</span>
+        <button id="btn-world3d-reset" class="hud-btn" type="button">Reset Pose</button>
+        <button id="btn-world3d-close" class="hud-btn" type="button">Face View</button>
+      </div>
+    </section>
+
+    <!-- Minimal subtle status dot (only visible when tapped or active) -->
+    <div id="mini-toast" class="mini-toast" aria-live="polite"></div>
+
+    <!-- Unobtrusive Side Settings Toggle -->
+    <button id="btn-settings-toggle" class="settings-toggle" type="button" aria-label="Open Vector settings" title="Settings &amp; 3D World">
+      <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="3"></circle>
+        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+      </svg>
+    </button>
+
+    <!-- Slide-out Settings & Control Drawer -->
+    <aside id="settings-drawer" class="settings-drawer hidden" aria-label="Vector settings panel">
+      <header class="drawer-header">
+        <h1>Vector Controls</h1>
+        <button id="btn-drawer-close" class="icon-btn" type="button" aria-label="Close settings">&times;</button>
+      </header>
+
+      <div class="drawer-body">
+        <!-- View Toggle -->
+        <section class="panel-group">
+          <div class="group-title">View</div>
+          <div class="row-actions">
+            <button id="btn-toggle-3d" class="btn btn-primary" type="button">Open 3D World</button>
+            <button id="btn-toggle-sound" class="btn" type="button">Audio: ON</button>
+          </div>
+          <label class="control-row">
+            <span>Eye Color</span>
+            <select id="select-eye-color" aria-label="Eye color preset"></select>
+          </label>
+          <div class="row-checks">
+            <label><input id="chk-scanlines" type="checkbox" checked /> Scanlines</label>
+            <label><input id="chk-glow" type="checkbox" checked /> OLED Glow</label>
+            <label><input id="chk-autodrive" type="checkbox" checked /> Auto Drive</label>
+          </div>
+        </section>
+
+        <!-- Sensors & Voice -->
+        <section class="panel-group">
+          <div class="group-title">Sensors &amp; Voice</div>
+          <div class="row-actions">
+            <button id="btn-toggle-camera" class="btn" type="button">Camera: OFF</button>
+            <button id="btn-flip-camera" class="btn" type="button">Flip</button>
+            <button id="btn-toggle-voice" class="btn" type="button">Mic: OFF</button>
+          </div>
+          <div class="status-line" id="sensor-status">Camera off · Voice off</div>
+          <canvas id="camera-preview" class="camera-preview hidden" width="160" height="120"></canvas>
+          <label class="control-col">
+            <span>Optional Vosk WS (Termux offline wake-word)</span>
+            <input id="input-vosk-url" type="text" placeholder="ws://localhost:2700" autocomplete="off" />
+          </label>
+        </section>
+
+        <!-- Interactive Behavior Triggers -->
+        <section class="panel-group">
+          <div class="group-title">Behavior Triggers</div>
+          <div class="trigger-grid">
+            <button class="btn btn-chip" data-trigger="wake" type="button">Hey Vector</button>
+            <button class="btn btn-chip" data-trigger="explore" type="button">Explore</button>
+            <button class="btn btn-chip" data-trigger="cube" type="button">Play Cube</button>
+            <button class="btn btn-chip" data-trigger="happy" type="button">Praise</button>
+            <button class="btn btn-chip" data-trigger="scold" type="button">Annoy</button>
+            <button class="btn btn-chip" data-trigger="cliff" type="button">Cliff</button>
+            <button class="btn btn-chip" data-trigger="obstacle" type="button">Obstacle</button>
+            <button class="btn btn-chip" data-trigger="shake" type="button">Shake</button>
+            <button class="btn btn-chip" data-trigger="charger" type="button">Charger</button>
+            <button class="btn btn-chip" data-trigger="sleep" type="button">Sleep</button>
+          </div>
+          <p class="hint-text">Tip: Drag on the face to guide gaze · Hold to pet · Double-tap for “Hey Vector”.</p>
+        </section>
+
+        <!-- Live Behavior Tree & Mood Telemetry -->
+        <section class="panel-group">
+          <div class="group-title">Behavior Tree &amp; Mood</div>
+          <div class="bt-readout">
+            <div><span class="label">Branch</span> <strong id="bt-branch">HighLevelAI</strong></div>
+            <div><span class="label">State</span> <strong id="bt-behavior">Observing</strong></div>
+            <div><span class="label">SimpleMood</span> <strong id="bt-mood">MedStim</strong></div>
+            <div><span class="label">Audio Cue</span> <strong id="bt-cue">none</strong></div>
+          </div>
+          <div id="mood-bars" class="mood-bars"></div>
+        </section>
+
+        <!-- ESP32 Hardware Bridge -->
+        <section class="panel-group">
+          <div class="group-title">ESP32 Hardware Bridge</div>
+          <div class="esp-row">
+            <input id="input-esp-url" type="text" placeholder="ws://192.168.1.42:81" autocomplete="off" />
+            <button id="btn-esp-connect" class="btn" type="button">Connect</button>
+          </div>
+          <div class="status-line" id="esp-status">Disconnected · virtual outputs only</div>
+        </section>
+      </div>
+    </aside>
+  </main>
+
+  <script type="module" src="./js/main.js"></script>
+</body>
+</html>

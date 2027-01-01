@@ -1,0 +1,10 @@
+{
+  "name": "vector-mobile",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Lightweight mobile-ready port of Anki Vector's architecture from kercre123/victor",
+  "scripts": {
+    "start": "python3 server.py",
+    "serve": "npx --yes serve -l 8080 ."
+  }
+}

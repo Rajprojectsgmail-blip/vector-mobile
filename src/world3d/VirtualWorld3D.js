@@ -30,6 +30,7 @@ export class VirtualWorld3D {
     this.cube = null;
 
     this.pose = { x: 0, z: 0.25, yaw: 0 };
+    this.orbit = { yaw: 0.58, pitch: 0.48, dist: 2.35, dragging: false, lx: 0, ly: 0 };
     this.cmd = {
       left_mmps: 0, right_mmps: 0, head_rad: 0.14, lift_mm: 32,
       leds: [[0, 217, 163], [0, 190, 142], [0, 145, 108]],
@@ -42,9 +43,9 @@ export class VirtualWorld3D {
     if (this.initialized) return true;
     let THREE;
     try {
-      THREE = await import('https://unpkg.com/three@0.170.0/build/three.module.js');
+      THREE = await import('../../vendor/three/three.module.js');
     } catch (_) {
-      this.container.innerHTML = '<div style="color:#9aa7b4;padding:24px;text-align:center;font-size:13px;">Three.js CDN unreachable. Procedural Face, Behavior Tree & Real Audio continue locally.</div>';
+      this.container.innerHTML = '<div style="color:#9aa7b4;padding:24px;text-align:center;font-size:13px;">Three.js failed to load. Procedural Face, Behavior Tree & Real Audio continue locally.</div>';
       return false;
     }
 
@@ -64,6 +65,21 @@ export class VirtualWorld3D {
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.container.innerHTML = '';
     this.container.appendChild(this.renderer.domElement);
+
+    const dom = this.renderer.domElement;
+    dom.addEventListener('pointerdown', (e) => {
+      this.orbit.dragging = true;
+      this.orbit.lx = e.clientX;
+      this.orbit.ly = e.clientY;
+    });
+    window.addEventListener('pointermove', (e) => {
+      if (!this.orbit.dragging || !this.active) return;
+      this.orbit.yaw -= (e.clientX - this.orbit.lx) * 0.01;
+      this.orbit.pitch = Math.max(0.18, Math.min(1.25, this.orbit.pitch + (e.clientY - this.orbit.ly) * 0.008));
+      this.orbit.lx = e.clientX;
+      this.orbit.ly = e.clientY;
+    });
+    window.addEventListener('pointerup', () => { this.orbit.dragging = false; });
 
     // Studio tabletop lighting
     this.scene.add(new THREE.HemisphereLight(0xdce6f2, 0x1d222a, 0.92));
@@ -213,7 +229,7 @@ export class VirtualWorld3D {
   update(dt_s) {
     if (!this.active || !this.initialized) return;
     const dt = Math.min(dt_s, 0.08);
-    const scaleMmToWorld = 0.004; // 100mm/s -> 0.40 units/s
+    const scaleMmToWorld = 0.004;
     const vL = this.cmd.left_mmps * scaleMmToWorld;
     const vR = this.cmd.right_mmps * scaleMmToWorld;
     const vLin = (vL + vR) * 0.5;

@@ -45,6 +45,70 @@ html, body {
   cursor: pointer;
 }
 
+/* One-tap iOS/Android permission splash */
+.start-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  background: #000000;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+  padding: 24px;
+  text-align: center;
+  transition: opacity 0.35s ease;
+}
+
+.start-overlay.fade-out {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.start-eyes-preview {
+  display: flex;
+  gap: 26px;
+  margin-bottom: 6px;
+}
+
+.start-eyes-preview span {
+  width: 34px;
+  height: 46px;
+  border-radius: 12px;
+  background: #00d9a3;
+  box-shadow: 0 0 28px rgba(0, 217, 163, 0.55);
+}
+
+.start-btn {
+  padding: 13px 32px;
+  border-radius: 999px;
+  border: 1px solid rgba(0, 217, 163, 0.65);
+  background: rgba(0, 217, 163, 0.16);
+  color: #00f0b5;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+}
+
+.start-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+  max-width: 260px;
+  line-height: 1.45;
+}
+
+.start-skip {
+  margin-top: 4px;
+  background: transparent;
+  border: none;
+  color: rgba(232, 238, 245, 0.45);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 6px 12px;
+}
+
 /* Unobtrusive side Settings icon */
 .settings-toggle {
   position: fixed;

@@ -16,6 +16,14 @@
 </head>
 <body>
   <main id="app" class="app-root">
+    <!-- One-tap start & sensor permission screen (ideal for iOS Safari) -->
+    <div id="start-overlay" class="start-overlay" aria-label="Start Vector">
+      <div class="start-eyes-preview" aria-hidden="true"><span></span><span></span></div>
+      <button id="btn-start-vector" class="start-btn" type="button">Wake Vector</button>
+      <p class="start-sub">Tap to enable Camera, Mic, Gyroscope &amp; Sound</p>
+      <button id="btn-skip-start" class="start-skip" type="button">Eyes only</button>
+    </div>
+
     <!-- Fullscreen OLED-Black Procedural Face Display -->
     <canvas id="face-canvas" aria-label="Vector procedural face display"></canvas>
 

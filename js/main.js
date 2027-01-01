@@ -261,6 +261,86 @@ faceCanvas.addEventListener('pointermove', (e) => {
   }
 });
 
+// One-tap iOS/Android start overlay: unlocks Audio, Camera, Mic, and Gyroscope together
+const startOverlay = document.getElementById('start-overlay');
+let gyroActive = false;
+let lastShakeTrigger = 0;
+
+function dismissStartOverlay() {
+  startOverlay.classList.add('fade-out');
+  setTimeout(() => startOverlay.classList.add('hidden'), 380);
+}
+
+function attachGyroListeners() {
+  if (gyroActive) return;
+  gyroActive = true;
+  window.addEventListener('devicemotion', (e) => {
+    const acc = e.accelerationIncludingGravity || e.acceleration;
+    if (!acc) return;
+    const mag = Math.hypot(acc.x || 0, acc.y || 0, acc.z || 0);
+    // Strong shake triggers real Vector RobotShaken / Dizzy animation & SFX
+    const now = performance.now();
+    if (mag > 22 && now - lastShakeTrigger > 3200) {
+      lastShakeTrigger = now;
+      bt.triggerShake();
+      showToast('Shaken!');
+    }
+  });
+  window.addEventListener('deviceorientation', (e) => {
+    if (isPointerDown || vision.state.faceVisible) return;
+    if (e.gamma == null || e.beta == null) return;
+    // Subtle natural eye gaze counterbalance when tilting iPhone
+    const gx = Math.max(-0.55, Math.min(0.55, (e.gamma || 0) / 45));
+    const gy = Math.max(-0.45, Math.min(0.45, ((e.beta || 45) - 45) / 45));
+    face.setGazeTarget(gx, gy);
+  });
+}
+
+async function requestAllSensorsAndStart() {
+  audio.unlock();
+
+  // 1. iOS 13+ Gyroscope / Motion permission MUST be called directly inside user gesture
+  try {
+    if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') {
+      const mPerm = await DeviceMotionEvent.requestPermission();
+      if (mPerm === 'granted') attachGyroListeners();
+    } else if (typeof DeviceMotionEvent !== 'undefined') {
+      attachGyroListeners();
+    }
+  } catch (_) {}
+
+  try {
+    if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+      await DeviceOrientationEvent.requestPermission();
+    }
+  } catch (_) {}
+
+  // 2. Camera permission (starts face/motion/darkness vision)
+  try {
+    const camOn = await vision.start();
+    camBtn.textContent = camOn ? 'Camera: ON' : 'Camera: OFF';
+    camBtn.classList.toggle('btn-active', camOn);
+    camPreview.classList.toggle('hidden', !camOn);
+  } catch (_) {}
+
+  // 3. Microphone / Wake-word permission
+  try {
+    const micOn = audio.toggleVoiceListening(voskInput.value.trim());
+    micBtn.textContent = micOn ? 'Mic: ON' : 'Mic: OFF';
+    micBtn.classList.toggle('btn-active', micOn);
+  } catch (_) {}
+
+  dismissStartOverlay();
+  bt.triggerWakeWord();
+  showToast('Vector awake!');
+}
+
+document.getElementById('btn-start-vector').addEventListener('click', requestAllSensorsAndStart);
+document.getElementById('btn-skip-start').addEventListener('click', () => {
+  audio.unlock();
+  dismissStartOverlay();
+});
+
 function releasePointer() {
   isPointerDown = false;
   clearTimeout(petHoldTimer);

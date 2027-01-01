@@ -342,6 +342,7 @@ function updateTelemetry(nowMs) {
 
 let lastFrame = performance.now();
 function loop(nowMs) {
+  requestAnimationFrame(loop);
   const dt = Math.min(0.05, Math.max(0.001, (nowMs - lastFrame) / 1000));
   lastFrame = nowMs;
 
@@ -355,10 +356,10 @@ function loop(nowMs) {
   anim.update(dt, { simpleMood: stimulation.getSimpleMood(), stimulated: mood.values.Stimulated });
   face.update(dt);
   face.render();
-  if (world3d.active) world3d.update(dt);
+  if (world3d.active) {
+    try { world3d.update(dt); } catch (err) { console.error('3D update error:', err); }
+  }
   updateTelemetry(nowMs);
-
-  requestAnimationFrame(loop);
 }
 
 requestAnimationFrame(loop);

@@ -57,8 +57,13 @@ export class VirtualWorld3D {
     const h = this.container.clientHeight || window.innerHeight;
     this.camera = new THREE.PerspectiveCamera(42, w / h, 0.05, 25);
     this.camera.position.set(1.45, 1.32, 2.15);
+    this.camera.lookAt(0, 0.14, 0.25);
 
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'low-power' });
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      preserveDrawingBuffer: true,
+      powerPreference: 'default',
+    });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
     this.renderer.setSize(w, h);
     this.renderer.shadowMap.enabled = true;
@@ -207,12 +212,19 @@ export class VirtualWorld3D {
 
     this.scene.add(this.robot);
     this.initialized = true;
+    this.renderer.render(this.scene, this.camera);
     return true;
   }
 
   async setActive(on) {
     this.active = on;
-    if (on) { await this.ensureInit(); this.resize(); }
+    if (on) {
+      const ok = await this.ensureInit();
+      if (ok) {
+        this.resize();
+        this.renderer.render(this.scene, this.camera);
+      }
+    }
   }
 
   resize() {
@@ -230,8 +242,10 @@ export class VirtualWorld3D {
     if (!this.active || !this.initialized) return;
     const dt = Math.min(dt_s, 0.08);
     const scaleMmToWorld = 0.004;
-    const vL = this.cmd.left_mmps * scaleMmToWorld;
-    const vR = this.cmd.right_mmps * scaleMmToWorld;
+    const lMm = Number.isFinite(this.cmd.left_mmps) ? this.cmd.left_mmps : 0;
+    const rMm = Number.isFinite(this.cmd.right_mmps) ? this.cmd.right_mmps : 0;
+    const vL = lMm * scaleMmToWorld;
+    const vR = rMm * scaleMmToWorld;
     const vLin = (vL + vR) * 0.5;
     const omega = (vL - vR) / 0.35;
 
@@ -248,8 +262,9 @@ export class VirtualWorld3D {
 
     this.robot.position.set(this.pose.x, 0, this.pose.z);
     this.robot.rotation.y = this.pose.yaw;
-    this.headPivot.rotation.x = -this.cmd.head_rad;
-    const lift01 = Math.max(0, Math.min(1, (this.cmd.lift_mm - 32) / 60));
+    this.headPivot.rotation.x = -(Number.isFinite(this.cmd.head_rad) ? this.cmd.head_rad : 0.14);
+    const liftMm = Number.isFinite(this.cmd.lift_mm) ? this.cmd.lift_mm : 32;
+    const lift01 = Math.max(0, Math.min(1, (liftMm - 32) / 60));
     this.liftPivot.rotation.x = -lift01 * 1.15;
 
     for (const w of this.wheels) {

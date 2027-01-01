@@ -13,7 +13,7 @@
  *   - VirtualWorld3D (Three.js desk driven 100% by BehaviorTreeRuntime + AnimationStreamer)
  */
 
-import { ProceduralFaceRenderer, OFFICIAL_EYE_HUES } from './face/ProceduralFaceRenderer.js';
+import { ProceduralFaceRenderer, OFFICIAL_EYE_HUES, loadEyeColorPresets } from './face/ProceduralFaceRenderer.js';
 import { AnimationStreamer } from './anim/AnimationStreamer.js';
 import { WwiseWebPlayer } from './audio/WwiseWebPlayer.js';
 import { MoodManager, EMOTION_TYPES } from './ai/MoodManager.js';
@@ -66,18 +66,26 @@ function showToast(text) {
   toastTimer = setTimeout(() => miniToast.classList.remove('show'), 1800);
 }
 
-// Eye color presets
+// Eye color presets loaded dynamically from ./assets/config/eye_color_config.json
 const eyeColorSelect = document.getElementById('select-eye-color');
-for (const [key, p] of Object.entries(OFFICIAL_EYE_HUES)) {
-  const opt = document.createElement('option');
-  opt.value = key;
-  opt.textContent = p.label;
-  eyeColorSelect.appendChild(opt);
-}
-eyeColorSelect.value = 'TIP_OVER_TEAL';
+loadEyeColorPresets().then((presets) => {
+  Object.assign(OFFICIAL_EYE_HUES, presets);
+  eyeColorSelect.innerHTML = '';
+  for (const [key, p] of Object.entries(OFFICIAL_EYE_HUES)) {
+    const opt = document.createElement('option');
+    opt.value = key;
+    opt.textContent = p.label;
+    eyeColorSelect.appendChild(opt);
+  }
+  if (OFFICIAL_EYE_HUES.TIP_OVER_TEAL) {
+    eyeColorSelect.value = 'TIP_OVER_TEAL';
+    face.setHuePreset('TIP_OVER_TEAL');
+  }
+});
 eyeColorSelect.addEventListener('change', () => {
   face.setHuePreset(eyeColorSelect.value);
-  showToast(OFFICIAL_EYE_HUES[eyeColorSelect.value].label);
+  const chosen = OFFICIAL_EYE_HUES[eyeColorSelect.value];
+  if (chosen) showToast(chosen.label);
 });
 
 // Live mood telemetry bars

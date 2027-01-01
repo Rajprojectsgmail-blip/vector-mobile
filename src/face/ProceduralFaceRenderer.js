@@ -23,16 +23,26 @@ export const EYE_PARAM_NAMES = [
   'saturation', 'lightness', 'glowSize', 'hotSpotCenterX', 'hotSpotCenterY', 'glowLightness',
 ];
 
-export const OFFICIAL_EYE_HUES = {
-  TIP_OVER_TEAL: { label: 'Teal (Default)', hue: 0.42, sat: 1.0 },
-  OVERFIT_ORANGE: { label: 'Orange', hue: 0.05, sat: 0.95 },
-  UNCANNY_YELLOW: { label: 'Yellow', hue: 0.11, sat: 1.0 },
-  NON_LINEAR_LIME: { label: 'Lime', hue: 0.21, sat: 1.0 },
-  SINGULARITY_SAPPHIRE: { label: 'Azure / Sapphire', hue: 0.57, sat: 1.0 },
-  FALSE_POSITIVE_PURPLE: { label: 'Purple', hue: 0.83, sat: 0.76 },
-  CONFUSION_MATRIX_GREEN: { label: 'Green', hue: 0.30, sat: 1.0 },
-  RAINBOW_EYES: { label: 'Coral / Rainbow', hue: 0.97, sat: 0.98 },
-};
+export async function loadEyeColorPresets() {
+  try {
+    const res = await fetch('./assets/config/eye_color_config.json');
+    if (!res.ok) return {};
+    const raw = await res.json();
+    const out = {};
+    for (const [k, v] of Object.entries(raw)) {
+      out[k] = {
+        label: k.toLowerCase().replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
+        hue: Number(v.Hue),
+        sat: Number(v.Saturation),
+      };
+    }
+    return out;
+  } catch (_) {
+    return {};
+  }
+}
+
+export const OFFICIAL_EYE_HUES = {};
 
 function defaultEye() {
   return {

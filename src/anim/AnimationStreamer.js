@@ -98,12 +98,24 @@ export class AnimationStreamer {
       hasLedFrame: false,
     };
 
+    this.triggerMap = {};
     this._init();
   }
 
   async _init() {
     await Promise.all([
       this.groupChooser.load(),
+      fetch('./assets/config/AnimationTriggerMap.json')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (!d) return;
+          for (const pair of d.Pairs || []) {
+            if (pair.CladEvent && pair.AnimName) {
+              this.triggerMap[pair.CladEvent] = pair.AnimName;
+            }
+          }
+        })
+        .catch(() => {}),
       fetch('./assets/animations/animations_manifest.json')
         .then((r) => (r.ok ? r.json() : null))
         .then((d) => {
@@ -114,6 +126,15 @@ export class AnimationStreamer {
         })
         .catch(() => {}),
     ]);
+  }
+
+  async playTrigger(cladTriggerName, mood = 'Default', opts = {}) {
+    const groupOrAnim = this.triggerMap[cladTriggerName];
+    if (!groupOrAnim) return false;
+    if (this.groupChooser.groups[groupOrAnim]) {
+      return this.playGroup(groupOrAnim, mood, opts);
+    }
+    return this.playClip(groupOrAnim, opts);
   }
 
   async _fetchClip(name) {
